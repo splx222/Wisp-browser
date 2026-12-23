@@ -100,6 +100,12 @@ pub struct Settings {
     /// Search address with `%s` for the words.
     pub search: String,
     pub extensions: BTreeMap<String, ExtState>,
+    /// Ask GitHub once a day whether there's a new version.
+    pub auto_update: bool,
+    /// Offer to save passwords, and fill them in.
+    pub save_passwords: bool,
+    /// Keep sign-ins that would otherwise end with the browser or with an unloaded tab.
+    pub stay_signed: bool,
     /// Restored window rectangle: left, top, right, bottom.
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
@@ -119,6 +125,9 @@ impl Default for Settings {
             lite_default: false,
             search: SEARCH[0].1.into(),
             extensions: BTreeMap::new(),
+            auto_update: true,
+            save_passwords: true,
+            stay_signed: true,
             window: None,
             maximized: false,
         }

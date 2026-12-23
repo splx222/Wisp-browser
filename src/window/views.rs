@@ -1,17 +1,18 @@
 //! The life of a tab: opening, leaving, pausing, unloading, reviving, crashing.
 
 use super::app::{App, EnvState, T_REVIVE, T_SCROLL};
-use super::{later, make_thumbnail, post, Event, HOST};
+use super::{later, make_thumbnail, post, when_ready, Event, HOST};
 use crate::app_info;
 use crate::block::{self, matcher};
 use crate::budget::policy;
 use crate::ghost::{cache, scripts, PageState};
-use crate::storage::settings::{ExtState, UnloadAfter};
+use crate::storage::settings::UnloadAfter;
+use crate::storage::signins;
 use crate::tabs::history::Go;
 use crate::tabs::state::{Effect, Input, Keep, State};
 use crate::tabs::{Capture, Tab};
 use crate::ui::chrome::{Closing, Look};
-use crate::ui::{uia, wic, win, Act};
+use crate::ui::{uia, wic, win, Act, Section};
 use crate::web::{Env, Failure, Popup, View, WebEvent};
 use std::rc::Rc;
 use std::time::Instant;
@@ -34,13 +35,6 @@ impl App {
 
     /// Opens a tab. With `show` it becomes the visible one; otherwise it starts as Unloaded.
     pub fn new_tab(&mut self, url: Option<&str>, after: Option<u64>, show: bool) {
-        // One empty tab is enough.
-        if url.is_none() {
-            if let Some(id) = self.tabs.list.iter().find(|t| t.blank()).map(|t| t.id) {
-                self.activate(id);
-                return self.start_edit();
-            }
-        }
         let id = self.tabs.fresh_id();
         let mut t = Tab::new(id);
         if let Some(u) = url {
@@ -52,11 +46,33 @@ impl App {
         self.tabs.touch(id);
         if show {
             self.activate(id);
-            if url.is_none() {
-                self.start_edit();
-            }
         } else {
             self.redraw();
+        }
+    }
+    /// An empty tab that isn't looked at yet.
+    pub fn add_blank(&mut self, after: Option<u64>) -> u64 {
+        self.new_tab(None, after, false);
+        self.tabs.newest()
+    }
+    /// Several empty tabs at once; the first of them is shown.
+    pub fn new_tabs(&mut self, n: usize) {
+        let ids: Vec<u64> = (0..n).map(|_| self.add_blank(None)).collect();
+        ids.first().into_iter().for_each(|i| self.activate(*i));
+    }
+    /// Several addresses at once: the first is shown, `here` in the tab that's open, and the others
+    /// wait as Unloaded tabs behind it.
+    pub fn open_many(&mut self, list: &[String], here: bool) {
+        let Some((first, rest)) = list.split_first() else { return };
+        if here {
+            self.navigate(first);
+        } else {
+            self.new_tab(Some(first), None, true);
+        }
+        let mut after = self.tabs.active;
+        for u in rest {
+            self.new_tab(Some(u), Some(after), false);
+            after = self.tabs.newest();
         }
     }
 
@@ -88,12 +104,13 @@ impl App {
             return self.begin_exit();
         }
         // Its picture stays behind and shrinks away.
-        let selected = self.tabs.active == id;
+        let selected = self.is_shown(id);
         let look = Look::of(&self.tabs.list[i], selected);
-        self.close_view(id);
         if self.tabs.get(id).is_some_and(|t| t.fullscreen) {
             self.set_fullscreen(false);
         }
+        self.leave_pair(id);
+        self.close_view(id);
         let t = self.tabs.list.remove(i);
         let after = i.checked_sub(1).and_then(|i| self.tabs.list.get(i)).map(|t| t.id);
         self.closing.iter_mut().filter(|c| c.after == Some(id)).for_each(|c| c.after = after);
@@ -115,6 +132,44 @@ impl App {
             next.into_iter().for_each(|n| self.activate(n));
         }
         self.show_active_tab();
+    }
+
+    /// A tab that shares the screen is about to close: the other one takes all of it.
+    fn leave_pair(&mut self, id: u64) {
+        if !self.split.as_ref().is_some_and(|s| s.has(id)) {
+            return;
+        }
+        if !self.is_shown(id) {
+            self.split = None;
+            return;
+        }
+        if self.split.as_ref().is_some_and(|s| s.keep.is_some()) {
+            self.finish_split();
+            if self.split.is_none() && self.tabs.active != id {
+                return;
+            }
+        }
+        let pane = self.pane(id);
+        let Some(other) = self.split.as_ref().map(|s| s.other(id)) else { return };
+        if self.tabs.active == id {
+            self.end_edit();
+            self.tabs.active = other;
+            self.update_title();
+        }
+        if let Some(s) = &mut self.split {
+            s.keep = Some(other);
+            if pane == 0 {
+                s.left = 0;
+                s.at.go(0.0);
+            } else {
+                s.right = 0;
+                s.at.go(1.0);
+            }
+        }
+        self.hide_stage(pane);
+        self.place_page(true);
+        self.now_visible(other);
+        self.kick();
     }
 
     pub fn reopen_tab(&mut self) {
@@ -142,27 +197,58 @@ impl App {
         if self.fullscreen {
             self.set_fullscreen(false);
         }
-        win::kill_timer(self.main, T_REVIVE);
-        self.switched = Some(Instant::now());
+        if self.split_shown().is_some_and(|s| s.keep.is_some()) {
+            self.finish_split();
+        }
+        let before = self.shown();
         self.tabs.active = id;
         self.tabs.touch(id);
-        // The new tab first, so it's on screen before the old one is captured underneath.
-        self.show_tab(id);
-        self.leave(old);
-        self.unload_beyond_cap();
-        self.update_title();
+        let now = self.shown();
+        if now != before {
+            win::kill_timer(self.main, T_REVIVE);
+            self.switched = Some(Instant::now());
+            // The new tab first, so it's on screen before the old one is captured underneath.
+            for i in now.iter().filter(|i| !before.contains(i)) {
+                self.show_tab(*i);
+            }
+            if now.len() == 1 {
+                self.hide_stage(1);
+            }
+            for i in before.iter().filter(|i| !now.contains(i)) {
+                self.leave(*i);
+            }
+            self.place_page(true);
+            self.unload_beyond_cap();
+        }
+        self.now_visible(id);
         self.show_active_tab();
         uia::announce(self.main, Act::Tab(id));
     }
 
-    fn show_tab(&mut self, id: u64) {
-        let r = self.page_px();
+    /// What follows the visible tab: the title, the keyboard, Edge's one tracking switch.
+    fn now_visible(&mut self, id: u64) {
+        self.update_title();
+        let Some(t) = self.tabs.get(id) else { return };
+        let (blank, url) = (t.blank(), t.url().to_string());
+        if blank && !self.exiting {
+            self.start_edit();
+        } else {
+            self.sync_tracking(&url);
+            self.focus_page();
+        }
+        self.check_store();
+    }
+
+    pub fn show_tab(&mut self, id: u64) {
+        let r = self.tab_px(id);
+        let hole = self.hole(r);
+        let pane = self.pane(id);
         let Some(t) = self.tabs.get_mut(id) else { return };
         t.left = None;
         t.audio_ended = None;
         if t.blank() {
             t.state = State::Live;
-            return self.set_stage(false, None, false);
+            return self.set_stage(id, false, None, false);
         }
         let was = t.state;
         let (state, effect) = was.step(Input::Activate);
@@ -173,29 +259,31 @@ impl App {
                 let captured = t.capture.take().is_some();
                 t.suspended = false;
                 if let (Some(v), Some(host)) = (t.view.clone(), t.host) {
-                    later(move || {
+                    when_ready(move || {
                         if was == State::WarmAudio {
                             v.set_low_memory(false);
                         } else if !captured {
                             v.resume();
                         }
-                        win::set_pos(host, Some(HWND_TOP), r, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                        v.set_bounds(r.right - r.left, r.bottom - r.top);
+                        // It may have had to wait, and something else is in front by now.
+                        if super::with_app(|a| a.is_shown(id)) != Some(false) {
+                            win::cut(host, r, hole);
+                            win::set_pos(host, Some(HWND_TOP), r, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            v.set_bounds(r.right - r.left, r.bottom - r.top);
+                        }
                         v.set_visible(true);
                     });
                 }
-                let url = t.url().to_string();
-                self.sync_tracking(&url);
-                self.hide_stage();
-                self.focus_page();
+                self.hide_stage(pane);
+                self.send_grip(id);
             }
             Effect::Create => {
                 if t.nav.current().is_some_and(|e| e.post) {
                     // Never send a form again by ourselves.
                     t.state = was;
-                    return self.set_stage(true, Some(("This page was a form submission.".into(), "Reload")), false);
+                    return self.set_stage(id, true, Some(("This page was a form submission.".into(), "Reload")), false);
                 }
-                self.set_stage(true, None, true);
+                self.set_stage(id, true, None, true);
                 self.kick();
                 // A short wait, so stepping through tabs with Ctrl+Tab doesn't load each one.
                 win::set_timer(self.main, T_REVIVE, 60);
@@ -205,7 +293,7 @@ impl App {
     }
 
     /// The tab is no longer visible: capture it, then pause, keep running or unload.
-    fn leave(&mut self, id: u64) {
+    pub fn leave(&mut self, id: u64) {
         let keep = self.keep();
         let Some(t) = self.tabs.get_mut(id) else { return };
         t.left = Some(Instant::now());
@@ -223,6 +311,7 @@ impl App {
         }
         (t.state, _) = t.state.step(Input::Leave { exempt: t.exempt(), keep });
         if t.loaded() {
+            self.save_signins();
             self.capture(id, true);
         } else {
             self.settle(id);
@@ -238,7 +327,11 @@ impl App {
         t.capture = Some(Capture { picture: !picture, state: false, since: Instant::now() });
         t.snap_url = if picture { None } else { t.snap_url.take() };
         let gen = t.gen;
+        let stay = self.settings.stay_signed;
         later(move || {
+            if stay {
+                v.script(scripts::SESSION_STORAGE, move |s| cache::keep_session(id, s.as_deref()));
+            }
             if picture {
                 v.snapshot(move |jpeg| post(Event::Picture(id, gen, jpeg)));
             }
@@ -275,7 +368,7 @@ impl App {
         if t.capture.as_ref().is_some_and(Capture::done) {
             t.capture = None;
             if self.exiting {
-                self.finish_exit();
+                self.exit_if_done();
             } else {
                 self.settle(id);
             }
@@ -292,13 +385,12 @@ impl App {
         }
     }
 
-    pub fn capture_active_for_exit(&mut self) -> bool {
-        let id = self.tabs.active;
-        let ready = self.tabs.get(id).is_some_and(|t| t.view.is_some() && t.loaded() && t.state == State::Live && !t.blank());
-        if ready {
-            self.capture(id, true);
+    pub fn capture_for_exit(&mut self) {
+        for id in self.shown() {
+            if self.tabs.get(id).is_some_and(|t| t.view.is_some() && t.loaded() && t.state == State::Live && !t.blank()) {
+                self.capture(id, true);
+            }
         }
-        ready
     }
 
     /// Brings the WebView in line with a hidden tab's state.
@@ -306,7 +398,7 @@ impl App {
         let Some(t) = self.tabs.get(id) else { return };
         match (t.state, t.view.clone(), t.host) {
             (State::Warm, Some(_), _) => self.suspend(id),
-            (State::WarmAudio, Some(v), Some(host)) => later(move || {
+            (State::WarmAudio, Some(v), Some(host)) => when_ready(move || {
                 v.set_visible(false);
                 win::show(host, SW_HIDE);
                 v.set_low_memory(true);
@@ -324,7 +416,7 @@ impl App {
             return;
         }
         let (Some(v), Some(host), gen) = (t.view.clone(), t.host, t.gen) else { return };
-        later(move || {
+        when_ready(move || {
             v.set_visible(false);
             win::show(host, SW_HIDE);
             v.suspend(move |ok| post(Event::Suspended(id, gen, ok)));
@@ -347,7 +439,7 @@ impl App {
 
     /// "Unload now" from the menu; works on any tab, even the visible one.
     pub fn unload_now(&mut self, id: u64) {
-        let visible = id == self.tabs.active;
+        let visible = self.is_shown(id);
         let Some(t) = self.tabs.get_mut(id) else { return };
         let was = t.state;
         let (s, e) = was.step(Input::ForceUnload);
@@ -369,12 +461,14 @@ impl App {
 
     /// Lets go of a tab's controller, if it has one. This is what frees the memory.
     pub fn close_view(&mut self, id: u64) {
-        let active = self.tabs.active;
+        let shown = self.is_shown(id);
         let Some(t) = self.tabs.get_mut(id) else { return };
         let (v, host) = (t.view.take(), t.host.take());
         if v.is_none() && host.is_none() {
             return;
         }
+        self.unloaded_at = self.seconds;
+        self.rest_at = Some(self.seconds + 15);
         (self.purge_at, self.purge_deep) = (Some(self.seconds + 3), false);
         self.workers_since.get_or_insert(self.seconds);
         t.gen += 1;
@@ -390,11 +484,12 @@ impl App {
         t.restore = false;
         t.memory = None;
         t.frame = None;
-        if id == active && !t.state.has_controller() && !self.exiting {
+        t.keys = 0;
+        if shown && !t.state.has_controller() && !self.exiting {
             let note = if t.state == State::Crashed { "Page crashed, click to reload." } else { "Unloaded, uses no memory." };
-            self.set_stage(true, Some((note.into(), "Reload")), false);
+            self.set_stage(id, true, Some((note.into(), "Reload")), false);
         }
-        later(move || {
+        when_ready(move || {
             if let Some(v) = v {
                 v.close();
             }
@@ -404,7 +499,7 @@ impl App {
         });
     }
 
-    fn unload_beyond_cap(&mut self) {
+    pub fn unload_beyond_cap(&mut self) {
         for id in policy::beyond_cap(&self.tabs.candidates()) {
             self.unload(id);
         }
@@ -476,9 +571,11 @@ impl App {
     }
 
     /// Asks for a controller for the visible tab, making the environment first if needed.
-    pub fn create_view_for_active(&mut self) {
-        let id = self.tabs.active;
-        let r = self.page_px();
+    pub fn create_views(&mut self) {
+        self.shown().into_iter().for_each(|id| self.create_view(id));
+    }
+    fn create_view(&mut self, id: u64) {
+        let r = self.tab_px(id);
         let main = self.main;
         let Some(t) = self.tabs.get_mut(id) else { return };
         if t.view.is_some() || t.host.is_some() || t.state != State::Reviving {
@@ -496,7 +593,9 @@ impl App {
                 let host = win::create(HOST, "", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, WINDOW_EX_STYLE(0), r, Some(main));
                 t.host = Some(host);
                 self.controllers_made += 1;
+                let hole = self.hole(r);
                 later(move || {
+                    win::cut(host, r, hole);
                     win::show(host, SW_SHOWNA);
                     env.create_view(host, id, gen, move |v| post(Event::View(id, gen, v)));
                 });
@@ -505,7 +604,7 @@ impl App {
     }
 
     fn got_view(&mut self, id: u64, gen: u32, view: Option<View>) {
-        let r = self.page_px();
+        let r = self.tab_px(id);
         let back = self.theme.page.0;
         let wanted = self.tabs.get(id).is_some_and(|t| t.gen == gen && t.host.is_some());
         let Some(v) = view.map(Rc::new) else {
@@ -513,19 +612,21 @@ impl App {
                 self.close_view(id);
                 self.tabs.get_mut(id).into_iter().for_each(|t| t.state = State::Ghost);
                 self.env = EnvState::None;
-                self.set_stage(true, Some(("The page couldn't be started.".into(), "Retry")), false);
+                self.set_stage(id, true, Some(("The page couldn't be started.".into(), "Retry")), false);
             }
             return;
         };
         if !wanted {
             // The tab was closed or left while the controller was on its way.
-            return later(move || v.close());
+            return when_ready(move || v.close());
         }
-        let stage = self.stage.hwnd;
-        let mut folders = Vec::new();
-        if !std::mem::replace(&mut self.ext_loaded, true) {
-            folders = self.extensions.iter().map(|e| e.folder.clone()).collect();
-        }
+        let stage = self.stages[self.pane(id)].hwnd;
+        self.load_extensions(&v);
+        let grip = self.grip();
+        // A new browser process has forgotten the cookies that end with it.
+        let pid = v.browser_pid();
+        let cookies = (self.settings.stay_signed && std::mem::replace(&mut self.signed_into, pid) != pid).then(signins::kept).flatten();
+        let session = if self.settings.stay_signed { cache::kept_session(id) } else { None };
         let Some(t) = self.tabs.get_mut(id) else { return };
         let url = t.url().to_string();
         t.view = Some(v.clone());
@@ -545,12 +646,21 @@ impl App {
             if (zoom - 1.0).abs() > 0.001 {
                 v.set_zoom(zoom);
             }
-            for f in folders {
-                let path = app_info::extensions_dir().join(&f);
-                v.add_extension(&path.to_string_lossy(), move |r| post(Event::Extension(f, r)));
+            v.set_grip(grip);
+            if let Some(s) = session {
+                v.first_script(&scripts::session_storage(&s));
             }
-            if !v.navigate(&url) {
-                post(Event::Web(id, gen, WebEvent::NavCompleted { ok: false, canceled: false, status: "That address isn't valid".into() }));
+            let go = {
+                let v = v.clone();
+                move || {
+                    if !v.navigate(&url) {
+                        post(Event::Web(id, gen, WebEvent::NavCompleted { ok: false, canceled: false, status: "That address isn't valid".into() }));
+                    }
+                }
+            };
+            match cookies {
+                Some(c) => signins::put_back(&v, c, go),
+                None => go(),
             }
         });
     }
@@ -581,75 +691,86 @@ impl App {
     fn revived(&mut self, id: u64) {
         let Some(t) = self.tabs.get_mut(id) else { return };
         (t.state, _) = t.state.step(Input::Loaded);
-        if id == self.tabs.active {
-            self.fade_stage();
+        if self.is_shown(id) {
+            self.fade_stage(id);
             win::set_timer(self.main, T_SCROLL, 500);
         }
         self.redraw();
     }
 
     pub fn retry_scroll(&mut self) {
-        let Some(t) = self.tabs.current() else { return };
-        if let (true, Some(reached), Some(v)) = (t.restore, t.reached, t.view.clone()) {
-            let js = scripts::retry_scroll(&t.page, reached);
-            later(move || v.script(&js, |_| ()));
+        for t in self.shown().into_iter().filter_map(|id| self.tabs.get(id)) {
+            if let (true, Some(reached), Some(v)) = (t.restore, t.reached, t.view.clone()) {
+                let js = scripts::retry_scroll(&t.page, reached);
+                later(move || v.script(&js, |_| ()));
+            }
         }
     }
 
     /// Some pages never finish loading. Four seconds after the document is ready is enough.
     pub fn check_slow_revive(&mut self) {
-        let id = self.tabs.active;
-        if self.tabs.get(id).is_some_and(|t| t.state == State::Reviving && t.dom_ready.is_some_and(|d| d.elapsed().as_secs() >= 4)) {
-            self.restore_page(id);
+        for id in self.shown() {
+            if self.tabs.get(id).is_some_and(|t| t.state == State::Reviving && t.dom_ready.is_some_and(|d| d.elapsed().as_secs() >= 4)) {
+                self.restore_page(id);
+            }
         }
     }
 
     // ---- the stage ----
 
     /// Covers the page area: the snapshot if there is one, plus a spinner or a note.
-    fn set_stage(&mut self, picture: bool, note: Option<(String, &'static str)>, spinner: bool) {
-        let r = self.page_px();
-        let id = self.tabs.active;
+    fn set_stage(&mut self, id: u64, picture: bool, note: Option<(String, &'static str)>, spinner: bool) {
+        let r = self.tab_px(id);
+        let home = self.tabs.get(id).is_some_and(Tab::blank);
+        let pane = self.pane(id);
         let ok = picture && self.tabs.get(id).is_some_and(|t| t.snap_url.as_deref() == Some(t.url()));
-        self.stage.image = if ok {
+        let image = if ok {
             let to = if self.theme.dark { 0 } else { 255 };
             wic::snapshot(&self.gfx.wic, &cache::snapshot(id).to_string_lossy(), r.right - r.left, to, 0.15)
         } else {
             None
         };
-        (self.stage.note, self.stage.spinner, self.stage.visible, self.stage.since) = (note, spinner, true, Instant::now());
-        self.stage.show.snap(1.0);
-        self.stage.fx.clear();
-        let h = self.stage.hwnd;
+        let s = &mut self.stages[pane];
+        // From one empty tab to the next nothing moves.
+        if !(home && s.home && s.visible) {
+            s.fx.clear();
+        }
+        (s.image, s.note, s.spinner, s.home, s.visible, s.since) = (image, note, spinner, home, true, Instant::now());
+        s.show.snap(1.0);
+        let h = s.hwnd;
+        self.kick();
+        let hole = self.hole(r);
         later(move || {
+            win::cut(h, r, hole);
             win::set_alpha(h, 255);
             win::set_pos(h, Some(HWND_TOP), r, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             win::invalidate(h, None);
         });
     }
 
-    pub fn hide_stage(&mut self) {
-        self.stage.visible = false;
-        self.stage.image = None;
-        self.stage.note = None;
-        self.stage.spinner = false;
-        self.stage.nodes.clear();
-        let h = self.stage.hwnd;
+    pub fn hide_stage(&mut self, pane: usize) {
+        let s = &mut self.stages[pane];
+        (s.visible, s.image, s.note, s.spinner, s.home) = (false, None, None, false, false);
+        s.nodes.clear();
+        let h = s.hwnd;
         later(move || win::show(h, SW_HIDE));
     }
 
     /// Cross-fades from what covers the page to the page.
-    pub fn fade_stage(&mut self) {
-        if !self.stage.visible {
-            return self.focus_page();
+    pub fn fade_stage(&mut self, id: u64) {
+        let pane = self.pane(id);
+        let s = &mut self.stages[pane];
+        if s.visible {
+            s.spinner = false;
+            s.show.go(0.0);
+            if s.show.x == 0.0 {
+                self.hide_stage(pane);
+            }
+            self.kick();
         }
-        self.stage.spinner = false;
-        self.stage.show.go(0.0);
-        if self.stage.show.x == 0.0 {
-            self.hide_stage();
+        if id == self.tabs.active {
             self.focus_page();
         }
-        self.kick();
     }
 
     // ---- moving within a tab ----
@@ -677,6 +798,7 @@ impl App {
             let Some(t) = self.tabs.get_mut(id) else { return };
             t.nav.push(url, "", None);
             (t.title, t.icon, t.snap_url, t.lite, t.state) = (String::new(), None, None, lite, State::Ghost);
+            t.draft.clear();
             self.show_tab(id);
         }
         self.update_title();
@@ -839,13 +961,16 @@ impl App {
         match e {
             Event::Env(Some(env)) => {
                 self.env = EnvState::Ready(env);
-                self.create_view_for_active();
+                self.create_views();
             }
             Event::Env(None) => {
                 (self.env, self.scheme) = (EnvState::None, None);
-                let id = self.tabs.active;
-                self.tabs.get_mut(id).into_iter().for_each(|t| t.state = State::Ghost);
-                self.set_stage(true, Some(("WebView2 couldn't start.".into(), "Retry")), false);
+                for id in self.shown() {
+                    if self.tabs.get(id).is_some_and(|t| t.state == State::Reviving) {
+                        self.tabs.get_mut(id).into_iter().for_each(|t| t.state = State::Ghost);
+                        self.set_stage(id, true, Some(("WebView2 couldn't start.".into(), "Retry")), false);
+                    }
+                }
             }
             Event::View(id, gen, v) => self.got_view(id, gen, v),
             Event::Web(id, gen, WebEvent::NewWindow { popup, .. }) if stale(self, id, gen) => {
@@ -865,10 +990,11 @@ impl App {
                 self.revived(id);
             }
             Event::Thumb(id, j) => self.tabs.get_mut(id).into_iter().for_each(|t| t.thumb = Some(Rc::new(j.clone()))),
-            Event::Update(u) => {
-                app_info::log(&format!("update: {u:?}"));
-                self.update = u;
-                self.redraw();
+            Event::Update(u) => self.update_said(u),
+            Event::ExtensionAdded(r) => self.extension_added(r),
+            Event::SignedOff => {
+                self.signing_off = false;
+                self.exit_if_done();
             }
             Event::Sample(list, frames) => self.sampled(list, frames),
             Event::Extension(folder, r) => self.got_extension(&folder, r),
@@ -877,45 +1003,44 @@ impl App {
         }
     }
 
-    fn got_extension(&mut self, folder: &str, r: Result<String, String>) {
-        let Some(e) = self.extensions.iter_mut().find(|e| e.folder == folder) else { return };
-        match r {
-            Ok(id) => {
-                let off = e.state == ExtState::Off;
-                e.id = Some(id.clone());
-                if let (true, Some(v)) = (off, self.tabs.list.iter().find_map(|t| t.view.clone())) {
-                    later(move || v.change_extension(&id, Some(false)));
-                }
-            }
-            Err(m) => e.error = Some(m),
-        }
-    }
-
     fn web_event(&mut self, id: u64, e: WebEvent) {
         let visible = id == self.tabs.active;
+        let shown = self.is_shown(id);
         let Some(t) = self.tabs.get_mut(id) else { return };
         match e {
+            WebEvent::Focused => return self.page_focused(id),
+            WebEvent::Strip(on) => return self.strip_hover(on && shown),
+            WebEvent::Drag(y) => return self.strip_drag(id, y),
+            WebEvent::Form(site) => return self.form_seen(id, &site),
+            WebEvent::Login(site, user, password) => return self.login_sent(site, user, password),
             WebEvent::NavStarting(url) => {
                 t.busy = true;
                 t.blocked = 0;
                 t.loading = Some(url.clone());
                 t.dom_ready = None;
                 let lite = self.lite_for(&url);
-                self.tabs.get_mut(id).into_iter().for_each(|t| t.lite = lite);
+                let changed = self.tabs.get_mut(id).is_some_and(|t| std::mem::replace(&mut t.lite, lite) != lite);
+                if changed && shown {
+                    self.place_page(true);
+                }
                 if visible {
                     self.sync_tracking(&url);
                 }
             }
             WebEvent::ContentLoading => {
                 t.icon_asks = 0;
+                t.keys = 0;
                 // Pages expect white paper unless they say otherwise, in dark mode too.
                 if let Some(v) = t.view.clone() {
-                    later(move || v.set_background(0xffffff));
+                    later(move || {
+                        v.set_background(0xffffff);
+                        v.drop_first_script();
+                    });
                 }
                 // A first visit has no snapshot to fade from: show the page as it arrives.
-                if visible && t.state == State::Reviving && !t.restore {
+                if shown && t.state == State::Reviving && !t.restore {
                     (t.state, _) = t.state.step(Input::Loaded);
-                    self.fade_stage();
+                    self.fade_stage(id);
                 }
             }
             WebEvent::DomLoaded => t.dom_ready = Some(Instant::now()),
@@ -934,6 +1059,9 @@ impl App {
                     if !t.busy {
                         t.loading = None;
                     }
+                }
+                if visible {
+                    self.check_store();
                 }
             }
             WebEvent::Title(s) => {
@@ -971,7 +1099,8 @@ impl App {
             }
             WebEvent::Fullscreen(on) => {
                 t.fullscreen = on;
-                if visible {
+                if shown {
+                    self.page_focused(id);
                     self.set_fullscreen(on);
                 }
             }
@@ -992,6 +1121,7 @@ impl App {
                 }
             }
             WebEvent::Download(d) => {
+                self.download_news = !(self.panel.is_some() && self.section == Section::Downloads);
                 match self.downloads.iter_mut().rev().find(|x| x.path == d.path && !x.done && !x.failed) {
                     Some(x) => *x = d,
                     None => self.downloads.push(d),
@@ -1006,7 +1136,9 @@ impl App {
     }
 
     fn nav_completed(&mut self, id: u64, ok: bool, canceled: bool, status: String) {
-        let visible = id == self.tabs.active;
+        self.rest_at = Some(self.seconds + 15);
+        let visible = self.is_shown(id);
+        let pane = self.pane(id);
         let Some(t) = self.tabs.get_mut(id) else { return };
         t.busy = false;
         if canceled {
@@ -1014,8 +1146,9 @@ impl App {
             t.loading = None;
         }
         if t.state != State::Reviving {
-            if visible && self.stage.visible && self.stage.note.is_none() && self.stage.show.done() {
-                self.fade_stage();
+            let s = &self.stages[pane];
+            if visible && s.visible && s.note.is_none() && s.show.done() {
+                self.fade_stage(id);
             }
             return;
         }
@@ -1025,7 +1158,7 @@ impl App {
             // Keep the snapshot and offer another try.
             self.close_view(id);
             self.tabs.get_mut(id).into_iter().for_each(|t| t.state = State::Ghost);
-            self.set_stage(true, Some((status, "Retry")), false);
+            self.set_stage(id, true, Some((status, "Retry")), false);
         } else if visible {
             self.revived(id);
         }
@@ -1053,7 +1186,7 @@ impl App {
         self.new_tab(Some(url), Some(from), true);
         win::kill_timer(self.main, T_REVIVE);
         let id = self.tabs.active;
-        let r = self.page_px();
+        let r = self.tab_px(id);
         let main = self.main;
         let Some(t) = self.tabs.get_mut(id) else { return later(move || p.refuse()) };
         t.gen += 1;
@@ -1061,8 +1194,10 @@ impl App {
         let host = win::create(HOST, "", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, WINDOW_EX_STYLE(0), r, Some(main));
         t.host = Some(host);
         self.controllers_made += 1;
-        let (back, stage) = (self.theme.page.0, self.stage.hwnd);
+        let (back, stage) = (self.theme.page.0, self.stages[self.pane(id)].hwnd);
+        let hole = self.hole(r);
         later(move || {
+            win::cut(host, r, hole);
             win::show(host, SW_SHOWNA);
             env.create_view(host, id, gen, move |v| {
                 let Some(v) = v else {

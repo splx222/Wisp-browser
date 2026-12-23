@@ -91,6 +91,16 @@ class Wisp:
         u.EnumWindows(ENUM(cb), 0)
         return out
 
+    def children(self, cls):
+        """The child windows whose class starts like this."""
+        out = []
+        def cb(h, _):
+            n = ctypes.create_unicode_buffer(99); u.GetClassNameW(h, n, 99)
+            if n.value.startswith(cls): out.append(h)
+            return True
+        u.EnumChildWindows(self.h, ENUM(cb), 0)
+        return out
+
     def popups(self):
         """The open popups by kind, as window handles."""
         return self.state()["windows"]

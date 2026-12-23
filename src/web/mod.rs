@@ -12,6 +12,7 @@ use crate::block::{self, matcher, Page, Request};
 use crate::storage::settings::ThemeChoice;
 use crate::tabs::history::Native;
 use crate::window::keys::{self, Action};
+use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -40,6 +41,26 @@ pub enum WebEvent {
     Shortcut(Action),
     Blocked,
     CloseRequested,
+    /// The page was clicked, or took the keyboard some other way.
+    Focused,
+    /// The pointer came to the strip along the page's top, or left it.
+    Strip(bool),
+    /// The strip is being dragged, from this many pixels below the page's top.
+    Drag(f32),
+    /// A password field showed up on this site.
+    Form(String),
+    /// A sign-in was sent off: site, user name, password. Never logged.
+    Login(String, String, String),
+}
+
+/// What the script `PAGE` reports. A page could send this itself, so it's only ever a hint.
+#[derive(serde::Deserialize)]
+#[serde(tag = "k", rename_all = "lowercase")]
+enum Said {
+    Strip { on: bool },
+    Drag { y: f32 },
+    Form,
+    Login { u: String, p: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -284,6 +305,10 @@ pub struct View {
     core: ICoreWebView2,
     pub shared: Rc<Shared>,
     unhook: RefCell<Vec<Unhook>>,
+    /// The script that puts the session storage back, until the first page is there.
+    first: Rc<RefCell<Option<String>>>,
+    /// How many pixels at the page's top move the window, and the script that knows it.
+    grip: Rc<RefCell<(Option<i32>, Option<String>)>>,
 }
 
 /// Adds a handler and remembers how to take it off again before `Close`.
@@ -326,7 +351,7 @@ impl View {
             loaded: Cell::new(false),
             downloads: Cell::new(0),
         });
-        let v = View { env, ctl, core, shared, unhook: RefCell::default() };
+        let v = View { env, ctl, core, shared, unhook: RefCell::default(), first: Rc::default(), grip: Rc::default() };
         v.configure();
         let mut list = Vec::new();
         v.hook_page(&mut list);
@@ -341,7 +366,7 @@ impl View {
         unsafe {
             if let Ok(s) = self.core.Settings() {
                 let _ = s.SetIsStatusBarEnabled(false);
-                let _ = s.SetIsWebMessageEnabled(false);
+                let _ = s.SetIsWebMessageEnabled(true);
                 let _ = s.SetAreHostObjectsAllowed(false);
                 if let Ok(s) = s.cast::<ICoreWebView2Settings6>() {
                     let _ = s.SetIsSwipeNavigationEnabled(false);
@@ -524,6 +549,27 @@ impl View {
             Ok(())
         });
         let s = self.shared.clone();
+        hook!(list, self.ctl, add_GotFocus, remove_GotFocus, FocusChangedEventHandler, move |_, _| {
+            s.send(WebEvent::Focused);
+            Ok(())
+        });
+        let s = self.shared.clone();
+        hook!(list, core, add_WebMessageReceived, remove_WebMessageReceived, WebMessageReceivedEventHandler, move |_, a| {
+            let Some(a) = a else { return Ok(()) };
+            // SAFETY: event arguments are valid during the event.
+            let (json, url) = (string(|p| unsafe { a.WebMessageAsJson(p) }), string(|p| unsafe { a.Source(p) }));
+            // The address comes from the engine, not from the page.
+            let site = || crate::storage::vault::site(&url);
+            match serde_json::from_str(&json) {
+                Ok(Said::Strip { on }) => s.send(WebEvent::Strip(on)),
+                Ok(Said::Drag { y }) => s.send(WebEvent::Drag(y)),
+                Ok(Said::Form) => site().into_iter().for_each(|h| s.send(WebEvent::Form(h))),
+                Ok(Said::Login { u, p }) if !p.is_empty() => site().into_iter().for_each(|h| s.send(WebEvent::Login(h, u.clone(), p.clone()))),
+                _ => {}
+            }
+            Ok(())
+        });
+        let s = self.shared.clone();
         hook!(list, core, add_NewWindowRequested, remove_NewWindowRequested, NewWindowRequestedEventHandler, move |_, a| {
             let Some(a) = a else { return Ok(()) };
             // SAFETY: event arguments are valid during the event, and after it through the deferral.
@@ -605,7 +651,14 @@ impl View {
         self.cdp("Page.navigateToHistoryEntry", &format!("{{\"entryId\":{id}}}"));
     }
     pub fn cdp(&self, method: &str, args: &str) {
-        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        self.ask(method, args, |_| ());
+    }
+    /// The same with an answer, as JSON; empty if it failed.
+    pub fn ask(&self, method: &str, args: &str, done: impl FnOnce(String) + 'static) {
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, json| {
+            done(json);
+            Ok(())
+        }));
         // SAFETY: strings outlive the call.
         let _ = unsafe { self.core.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(args), &done) };
     }
@@ -624,6 +677,43 @@ impl View {
     pub fn drop_caches(&self, hard: bool) {
         let level = if hard { "critical" } else { "moderate" };
         self.cdp("Memory.simulatePressureNotification", &format!("{{\"level\":\"{level}\"}}"));
+    }
+    /// Stops the service workers no open page uses: those of closed pages, which otherwise keep
+    /// their renderer for a minute or more. Extensions look after theirs themselves.
+    pub fn stop_idle_workers(self: &Rc<Self>) {
+        let said = Rc::new(RefCell::new(Vec::<Value>::new()));
+        let mut hooks = Vec::new();
+        for name in ["workerRegistrationUpdated", "workerVersionUpdated"] {
+            // SAFETY: the string outlives the call.
+            let Ok(r) = (unsafe { self.core.GetDevToolsProtocolEventReceiver(&HSTRING::from(format!("ServiceWorker.{name}"))) }) else { return };
+            let said = said.clone();
+            let h = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, a| {
+                if let Some(a) = a {
+                    let mut p = PWSTR::null();
+                    // SAFETY: `p` receives a string that `take_pwstr` frees.
+                    let json = unsafe { a.ParameterObjectAsJson(&mut p).map(|()| take_pwstr(p))? };
+                    said.borrow_mut().extend(serde_json::from_str::<Value>(&json));
+                }
+                Ok(())
+            }));
+            let mut token = 0;
+            // SAFETY: `token` is a live local; the handler is taken off again below.
+            if unsafe { r.add_DevToolsProtocolEventReceived(&h, &mut token) }.is_ok() {
+                hooks.push((r, token));
+            }
+        }
+        let v = self.clone();
+        // It reports all there are before it answers.
+        self.ask("ServiceWorker.enable", "{}", move |_| {
+            for (r, token) in hooks {
+                // SAFETY: the token is from this receiver.
+                let _ = unsafe { r.remove_DevToolsProtocolEventReceived(token) };
+            }
+            for id in idle_workers(&said.take()) {
+                v.cdp("ServiceWorker.stopWorker", &json!({ "versionId": id }).to_string());
+            }
+            v.cdp("ServiceWorker.disable", "{}");
+        });
     }
     /// Stops every service worker of the profile. They start again on demand.
     pub fn stop_workers(&self) {
@@ -709,6 +799,56 @@ impl View {
         }));
         // SAFETY: the string outlives the call; if it fails the callback is simply dropped.
         let _ = unsafe { self.core.ExecuteScript(&HSTRING::from(js), &h) };
+    }
+
+    /// Sets how many pixels at the top of every page from now on move the window.
+    pub fn set_grip(&self, px: i32) {
+        let (before, old) = {
+            let mut g = self.grip.borrow_mut();
+            if g.0 == Some(px) {
+                return;
+            }
+            (g.0.replace(px), g.1.take())
+        };
+        let (grip, core) = (self.grip.clone(), self.core.clone());
+        let h = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, id| {
+            let mut g = grip.borrow_mut();
+            if g.0 == Some(px) && g.1.is_none() {
+                g.1 = Some(id);
+            } else {
+                // It changed again before this answer.
+                drop(g);
+                // SAFETY: the string outlives the call.
+                let _ = unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
+            }
+            Ok(())
+        }));
+        // SAFETY: the strings outlive the calls.
+        unsafe {
+            if let Some(id) = old {
+                let _ = self.core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id));
+            }
+            let _ = self.core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(crate::ghost::scripts::page(px)), &h);
+            if before.is_some() {
+                let _ = self.core.PostWebMessageAsJson(&HSTRING::from(format!("{{\"grip\":{px}}}")));
+            }
+        }
+    }
+    /// Runs a script before anything else in the next page, once.
+    pub fn first_script(&self, js: &str) {
+        let first = self.first.clone();
+        let h = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, id| {
+            *first.borrow_mut() = Some(id);
+            Ok(())
+        }));
+        // SAFETY: the string outlives the call.
+        let _ = unsafe { self.core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js), &h) };
+    }
+    pub fn drop_first_script(&self) {
+        if let Some(id) = self.first.take() {
+            // SAFETY: the string outlives the call.
+            let _ = unsafe { self.core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
+        }
     }
 
     /// Takes a JPEG of the visible page.
@@ -858,5 +998,31 @@ fn error_text(e: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
         | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => "The site's security certificate isn't valid",
         _ => "The page couldn't be loaded",
+    }
+}
+
+/// From what the engine says about service workers to those that run without a page of theirs.
+fn idle_workers(said: &[Value]) -> Vec<String> {
+    let all = |list: &'static str| said.iter().filter_map(move |v| v[list].as_array()).flatten();
+    let own = |id: &Value| all("registrations").any(|r| r["registrationId"] == *id && r["scopeURL"].as_str().is_some_and(|u| u.starts_with("http")));
+    all("versions")
+        .filter(|v| v["runningStatus"] == "running" && v["controlledClients"].as_array().is_none_or(Vec::is_empty) && own(&v["registrationId"]))
+        .filter_map(|v| v["versionId"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_workers_without_a_page_are_idle() {
+        let v = |id: &str, reg: &str, run: &str, pages: &[&str]| json!({ "versionId": id, "registrationId": reg, "runningStatus": run, "controlledClients": pages });
+        let said = [
+            json!({ "registrations": [{ "registrationId": "a", "scopeURL": "https://a.com/" }, { "registrationId": "e", "scopeURL": "chrome-extension://x/" }] }),
+            json!({ "versions": [v("1", "a", "running", &[]), v("2", "a", "running", &["page"]), v("3", "a", "stopped", &[]), v("4", "e", "running", &[])] }),
+        ];
+        assert_eq!(idle_workers(&said), ["1"]);
+        assert!(idle_workers(&[]).is_empty());
     }
 }

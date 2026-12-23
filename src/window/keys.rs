@@ -25,6 +25,7 @@ pub enum Action {
     DevTools,
     History,
     Downloads,
+    Split,
     Settings,
     Escape,
 }
@@ -69,6 +70,7 @@ pub fn shortcut(vk: u16, m: Mods) -> Option<Action> {
             VK_L => A::ToggleLite,
             VK_M => A::DebugOverlay,
             VK_I => A::DevTools,
+            VK_E => A::Split,
             _ => return None,
         },
         (false, false, true) => match k {

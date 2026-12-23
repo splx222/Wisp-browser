@@ -19,14 +19,16 @@ This is a personal project for one user on a Windows laptop (RTX 3050 Ti, 4 GB V
 - A revived tab **reloads**. Video position, unsent text in rich editors (Discord, Google Docs), and in-page app state are lost unless the site saves them itself. Plain `<input>` / `<textarea>` text and scroll position are restored by us.
 - WebView2 can't restore its own navigation history. Wisp keeps its own per-tab history list, and Back/Forward on a revived tab navigates through that list.
 - **Closing or unloading tabs doesn't give everything back.** Edge's shared processes (GPU, browser, audio) keep some caches after pages are gone, tens of MB in a long session. The unloaded tabs themselves cost almost nothing, and a restart clears it.
-- **Extensions** load only as unpacked folders and have no toolbar icon, badge or popup in WebView2 ([Microsoft docs](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2profile7)). Wisp's built-in blocker is the main ad blocker, not an extension.
+- **Extensions** have no toolbar icon, badge or popup in WebView2, and it takes them only as unpacked folders ([Microsoft docs](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2profile7)). Wisp fetches and unpacks them itself and opens an extension's popup page as a tab, but one that needs the tab it was opened over, a badge or a side panel may not work. Wisp's built-in blocker is the main ad blocker, not an extension.
+- **Staying signed in** works as far as the site allows: Wisp keeps cookies and the tab's own storage, but a site can still end a sign-in on its server.
+- **Saved passwords** are encrypted for the Windows account. Whoever uses that account, or a program running in it, can use them.
 - Requires the **WebView2 Runtime**. It ships with Windows 11 and nearly all Windows 10 machines, but not every one ([Microsoft docs](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)).
 
 ## Design direction
 
 **Reference: the macOS "Search" browser** (searchbrowser.app, github.com/driceroland/Search). What to take from it, in our own words: the page is the product and the browser almost disappears. There's no toolbar row, no start page, no bookmarks bar, no suggestion panels. One field does both addresses and search. Tabs sit across the top or down the left, the user's choice. Everything else (downloads, history, settings) opens as a panel over the page when asked for and closes with Esc. Quiet colours, light and dark pairs that follow the system. Wisp should feel like that on Windows, not like a copy of Chrome or Edge.
 
-**The rule for every UI decision:** if it isn't needed right now, it isn't on screen. The default window shows exactly three things: tabs, the address field, the page.
+**The rule for every UI decision:** if it isn't needed right now, it isn't on screen. The default window shows tabs, the address field and the page, plus the few small buttons the user asked for: new tab, extensions, split screen, downloads, and an arrow when there's an update.
 
 ### UI is native, never HTML
 
@@ -41,13 +43,17 @@ All of Wisp's own UI is drawn natively with **Direct2D + DirectWrite** (text fie
 - Spacing on an 8 px grid; corners 6 px; no drop shadows, no gradients, no borders except one 1 px hairline between chrome and page.
 - Per-monitor DPI aware (v2); everything crisp at 100%–200%.
 - The window has no `WS_SYSMENU` style: with it, Windows draws a second set of caption buttons behind ours on the Mica frame. Wisp draws and handles its own. Right-clicking empty chrome opens a small menu instead (New tab, Reopen, layout, History, Downloads, Extensions, Settings).
-- In the side layout the window buttons sit in the sidebar's top row (stacked in the folded column), so the page gets the full window height.
+- **The window buttons are always at the window's top right**, in both layouts. In the side layout they lie over the page's corner in a small plate with the frame's colour, and that corner is cut out of the page's window (`win::cut`), so the page still gets the full height.
+- **The whole top strip moves the window**, 32 px high (`chrome::GRIP`), from the left edge to the buttons. Over the sidebar and in the top layout it's ordinary frame. In the side layout it's invisible over the page: the page reaches the window's top, a faint line shows the strip's lower edge while the pointer is in it, a plain click still goes to the page, and only pressing and dragging moves the window. The page keeps running meanwhile.
+  - The page's script tells Wisp about the pointer and the drag (`ghost::scripts::PAGE`); drags that start in a text field, a slider or something the page itself lets you drag belong to the page.
+  - A **Lite** page runs no scripts, so it starts below a real strip of the frame instead (`strip_px`).
 
 ### Address field
 
 - One field for URL and search. Shows the domain only when not focused (`wikipedia.org`), the full URL when focused.
 - Back, forward and reload are small icons at the field's left; back/forward hide when unavailable.
 - Inside the field's right end, shown only when relevant: the shield with the blocked count (when > 0), the **Lite** chip (when Lite is on, or on hover; the shield shows on hover too, so a site can be allowed even when only Edge blocked something), and the memory pill (total vs budget; click opens the debug overlay). Nothing else lives in the chrome.
+- Several addresses pasted at once (one per line or with spaces between) open as that many tabs, at most 200; only the first one loads.
 - Autocomplete from local history and open tabs only; nothing is sent anywhere until Enter. It completes inside the field (Up/Down for other matches); there is no suggestion panel.
 
 ### Tabs: two layouts, switchable
@@ -55,14 +61,21 @@ All of Wisp's own UI is drawn natively with **Direct2D + DirectWrite** (text fie
 - **Top (horizontal):** one row in the title bar. Tabs shrink evenly as more open, down to favicon + state badge only; beyond that the row scrolls with the wheel. The address field is a slim row (about 36 px) under the tabs.
 - **Side (vertical):** a sidebar on the left (default width 240 px) with the address field at its top and tabs listed below, so the page gets the full window height.
   - **Resize:** drag its edge, 160–480 px. Pulled in below 110 px it becomes a 48 px icon column (favicons + state badges). Double-click the edge for the default width. The width is remembered.
-  - **Hide:** **Ctrl+B**, the button in the sidebar's top row (shown on hover), the window menu or Settings (Sidebar: Full, Icons only, Hidden). The page then gets the whole window.
+  - **Hide:** **Ctrl+B**, the button in the sidebar's top row, the window menu or Settings (Sidebar: Full, Icons only, Hidden). The page then gets the whole window.
   - **Peek:** with the sidebar hidden, resting the pointer at the window's left edge for 60 ms slides it out over the page, and it goes back 260 ms after the pointer has left. It stays out while the pointer is in it (12 px of slack), while an address is typed, during a drag and while a menu is open. Passing the edge quickly doesn't open it. Ctrl+B or the pin button while it's out keeps it. Hovering the icon column opens it the same way. When it's hidden with the pointer at the edge, the pointer has to move off first.
 - Switch layouts in Settings or with **Ctrl+Shift+S**, instantly, without restarting and without reloading or changing any tab's state. Remember the choice.
 - Both layouts support: drag to reorder, middle-click to close, the right-click menu ("Keep alive", "Unload now", "Lite mode", "Close"), and pinned tabs that shrink to their favicon at the start of the list.
-- A "+" shows at the end of the tabs only while the pointer is among them. "Pin" is in the tab menu too.
+- A "+" is always at the end of the tabs ("New tab" in the sidebar). "Pin" is in the tab menu too.
+- **Buttons:** in the side layout, hide the sidebar, extensions and split screen are at the sidebar's top left, downloads at its bottom right and the update arrow at its bottom left. In the top layout the same ones sit at the right end of the address row. The arrow is there only when there's a newer version; a click updates and starts the new one.
+- **Logo:** the user's own, a ring of 16 dots. Black in the light theme, #d0d0d0 in the dark one (pure white glares), drawn as shapes (`stage::logo`). A small one is the icon of an empty tab. The program's icon is the small black one on a white tile, so it shows on any taskbar (`assets/make_logo.py`).
+- **New tab page:** the logo, one field in the middle, nothing else, drawn by Wisp. It has no WebView, so an empty tab costs a few KB. Each keeps what was typed in it. Any number can be opened.
 - Ctrl+click, middle-click and Shift+Ctrl+click on a link open it as an **Unloaded** background tab: it costs nothing until you look at it.
 - **Ctrl+K**: quick tab finder over the page; type to filter open tabs by title or domain, Enter to jump. Ghost tabs are included and revive on jump.
 - Hovering an Unloaded tab for 500 ms shows its snapshot thumbnail in a small preview card.
+
+### Split screen
+
+Two tabs side by side (`src/window/split.rs`): the split button, Ctrl+Shift+E, or "Open beside this page" in a tab's menu. Both are Live and exempt from unloading while they're shown. The gap between them can be dragged (20 to 80 %). Going to a third tab leaves both like any other tab; going back to either brings both. Closing one gives the other all the room. The pair is saved with the session. It costs what one more live page costs, and nothing when it isn't used.
 
 ### Movement
 
@@ -99,7 +112,9 @@ Every tab, in both layouts and in the folded sidebar, shows its memory state at 
 
 Anything that draws over the page (panels, tab finder, preview card, the peeking sidebar) must be its own owned popup window, because the WebView2 child window covers anything the main window draws in that area.
 
-Settings, downloads, history and the extension list open as one panel sliding over the right side of the page (or a centred card in narrow windows), drawn natively, closed with Esc or a click outside. No separate windows, no dialogs except the WebView2-missing one.
+The extension button opens a small list under it: a click opens an extension's page, a gear its settings, a switch turns it off, and below are Get extensions, From a file and Manage. Questions (save this password, add this extension) are one small card at the page's top right.
+
+Settings, downloads, history, passwords and the full extension list open as one panel sliding over the right side of the page (or a centred card in narrow windows), drawn natively, closed with Esc or a click outside. No separate windows, no dialogs except the WebView2-missing one.
 
 ### What this costs in RAM
 
@@ -114,7 +129,7 @@ Close to nothing: the tab strip, sidebar, badges and panels are a few MB in Wisp
   - `serde` + `serde_json` for settings and session files. Nothing else without asking.
   - **Not `wry`/`tao`.** wry is built around one webview per window and its own lifecycle; Wisp needs many controllers in one window, closed and recreated constantly, with the raw COM interfaces. Use `webview2-com` directly.
 - UI: Win32 through `windows`, drawn with **Direct2D + DirectWrite**, address field as a native `EDIT` control, snapshots via **WIC**, as set out in Design direction. No GUI framework crate and never a WebView for Wisp's own UI.
-- Threading: everything WebView2 runs on the single UI (STA) thread. App state lives in one thread-local `RefCell<Option<App>>`; WebView2 handlers only post events to it, and calls out of it are queued with `later(..)` and run after the borrow ends. WebView2 can fire events **re-entrantly** inside a call you're making (e.g. `Close`, `Navigate`), so never hold a `RefCell` borrow across a WebView2 call; take what you need, drop the borrow, then call. A `BorrowMutError` panic here is the most likely crash; design for it from the start.
+- Threading: everything WebView2 runs on the single UI (STA) thread. App state lives in one thread-local `RefCell<Option<App>>`; WebView2 handlers only post events to it, and calls out of it are queued with `later(..)` and run after the borrow ends. WebView2 can fire events **re-entrantly** inside a call you're making (e.g. `Close`, `Navigate`), so never hold a `RefCell` borrow across a WebView2 call; and calls into Edge can **wait for its process**, so nothing that must answer at once may call it directly (that froze Wisp on slow PCs before 0.3); take what you need, drop the borrow, then call. A `BorrowMutError` panic here is the most likely crash; design for it from the start.
 - `Cargo.toml` release profile:
   ```toml
   [profile.release]
@@ -139,14 +154,15 @@ src/
   main.rs             entry, single-instance (named mutex + WM_COPYDATA to forward URLs)
   app_info.rs         name, version, folders, GitHub project
   update.rs           "Check for updates": newest release, download, check, swap the exe
-  window/             main window, layout, DPI, keyboard shortcuts
+  ext/                extensions: folders, manifests, store packages (own ZIP and CRX reader)
+  window/             main window, layout, DPI, keyboard shortcuts, split.rs, extras.rs (cards, sign-ins, strip)
   tabs/               Tab model, TabManager, state machine, history list
   web/                WebView2 environment, controller lifecycle, scripts
   ghost/              snapshot capture, state capture/restore scripts, snapshot cache
   budget/             memory sampling, budget enforcement
   block/              request filtering, list loading, matching
   ui/                 animation, title bar, top tab strip, sidebar, state badges, address field, tab finder, panels, debug overlay
-  storage/            settings + session file (JSON), per-site modes
+  storage/            settings + session file (JSON), per-site modes, vault.rs (passwords), signins.rs (session cookies)
 assets/blocklists/    bundled domain lists (see Blocking)
 tests/                integration tests; unit tests live next to the code in #[cfg(test)] modules
 ```
@@ -174,7 +190,8 @@ LIVE  --leave-->  WARM  --(timer or budget)-->  GHOST
 - **GHOST**: no controller. Holds: snapshot file path, a small in-memory thumbnail, URL, title, favicon, our history list + index, scroll X/Y, captured form fields, Lite flag.
 - The audio exemption lasts 10 s after the sound stops, so a gap between two songs doesn't unload the player.
 - **Unload after** (Settings): how long a tab you left stays Paused before it's Unloaded. Choices: Immediately, 15 s, 30 s, 1 min (default), 2 min, 5 min, 10 min, Never. Immediately skips Paused and unloads on leave. Never keeps tabs Paused until the RAM budget or the 2-warm-tab cap unloads them; if the budget is also Off, Settings says in one line that paused tabs then stay in memory. A change applies at once to tabs already Paused (re-time them from when they were left), with no reload. Saved in the settings file. The Paused tooltip's countdown follows it.
-- Exempt from ghosting: pinned-as-"Keep alive" tabs (user toggle per tab, e.g. Discord), tabs playing audio, tabs with an active download, tabs in fullscreen, the tab with DevTools open.
+- **Never unload** (Settings, or a tab's menu): a list of sites whose tabs are always kept alive, like "Keep alive" for each of them.
+- Exempt from ghosting: pinned-as-"Keep alive" tabs (user toggle per tab, e.g. Discord), tabs of sites on the Never unload list, both sides of a split screen, tabs playing audio, tabs with an active download, tabs in fullscreen, the tab with DevTools open.
 
 ### Capturing a ghost (in this order, before Close)
 
@@ -198,10 +215,11 @@ Steps 1 to 3 happen the moment a tab is **left**, while its page is still visibl
 ### RAM budget
 
 - Setting: budget in MB (default **600 MB**, minimum 300) plus "Off".
-- Every 2 s, call `Environment.GetProcessInfos()`, open each PID, read `PrivateUsage` with `GetProcessMemoryInfo`, add Wisp's own process. That total is "Wisp memory".
+- Every 2 s, call `Environment.GetProcessInfos()`, open each PID, read `PrivateWorkingSetSize` with `GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX2`), add Wisp's own process. That total is "Wisp memory", and it's the figure Task Manager shows. `PrivateUsage`, used before 0.3, also counts memory that was only reserved and showed about twice as much; it's only the fallback for older Windows 10. The pill changes from 2 MB of difference on.
 - Over budget: suspend warm tabs first, then ghost tabs in least-recently-used order (skipping exempt ones), re-measuring between each step, until under budget or only the live tab and exempt tabs remain. Never touch the live tab.
 - **Dropping caches.** Closed pages leave tens of MB of caches in WebView2's browser and GPU processes. 3 s after an unload Wisp sends the DevTools command `Memory.simulatePressureNotification` with level `moderate` through the live tab; when over budget with nothing left to unload, level `critical`, at most every 10 s. 9 s after the gentle signal one `critical` follows, once.
-- **Leftover service workers.** A closed page's service worker keeps its renderer (often 100 MB or more) for another 30 s. When over budget with nothing left to unload and a renderer without a page exists, Wisp stops all service workers through the DevTools command `ServiceWorker.stopAllWorkers`, once per round of unloads. The visible page's worker stops too and starts again on demand. Measured with 20 heavy tabs: over 600 MB for 10.3 s after the last tab without this, 0.5 s and 2.1 s with it.
+- **Handing back.** 15 s after the last page load or unload, Wisp asks Windows to take back what Edge's GPU, browser and utility processes don't use (`EmptyWorkingSet`), once, and not while something plays. What they still need they take again at once; the rest gets compressed or goes to the page file, so it's no longer in RAM but Windows still keeps it somewhere. Page processes are left alone.
+- **Leftover service workers.** A closed page's service worker keeps its renderer (often 100 MB or more) for another 30 s, some for minutes. With both of the signals above, Wisp also stops the workers that no open page uses (`ServiceWorker.stopWorker`, found through `controlledClients`); those of open pages and of extensions are left alone. When over budget with nothing left to unload and a renderer without a page exists, Wisp stops all service workers through the DevTools command `ServiceWorker.stopAllWorkers`, once per round of unloads. The visible page's worker stops too and starts again on demand. Measured with 20 heavy tabs: over 600 MB for 10.3 s after the last tab without this, 0.5 s and 2.1 s with it.
 - Wisp also gives back its own drawing buffers and heap caches every 10 s while no panel is open. Text is drawn without Direct2D clipping and colour-font options unless a string needs them, and the notch behind the badges is cut into the favicon once: per tab, those cost several MB of Direct2D buffers.
 - Show the total and budget in the memory pill in the address field (see Design direction; click opens the debug overlay).
 - **Debug overlay** (Ctrl+Shift+M): each tab's state, each WebView2 process with kind and MB, total vs budget. This is how you (Claude Code) verify the memory claims.
@@ -212,6 +230,7 @@ Steps 1 to 3 happen the moment a tab is **left**, while its page is still visibl
 - **Domain blocklist**: bundle a compact domain list (for example a hosts-style ads+trackers list, converted at build time to one sorted file of domains). Load it into a hash set of domain strings; match a request host and each parent domain (`a.b.ads.com` → `b.ads.com` → `ads.com`). Check the list's license and record it in `assets/blocklists/LICENSES.md`. Users can add their own list file and a per-site "allow" exception.
 - Hook it with `WebResourceRequested` and a `*` filter registered with request source kind **All**, so iframes, shared workers and service workers are covered too ([enum docs](https://learn.microsoft.com/fr-fr/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2webresourcerequestsourcekinds)). Block by setting a `403` response with an empty body ([request handling docs](https://learn.microsoft.com/en-us/microsoft-edge/webview2/how-to/webresourcerequested)). Keep the handler allocation-free and fast; every request passes through it. Measure page load on 3 sites with and without the filter and note the difference in the README.
 - **Autoplay**: start the environment with `AdditionalBrowserArguments = "--autoplay-policy=document-user-activation-required"`. This is a Chromium switch, not a documented WebView2 API, so it was verified: it works, but only together with `--disable-features=PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies`. Without that, Chromium's built-in list of media sites lets YouTube start by itself after visiting another site. It only covers media with sound; muted video still starts, which news sites use everywhere. So an injected script (`AddScriptToExecuteOnDocumentCreated`) holds muted media until the first click or key press on the page.
+  Edge counts any script **or message** sent into a page as a user's click, which lifts this rule. So nothing is sent into a page while it loads: what the page's script must know (the strip's height) is written into it beforehand (`View::set_grip`).
 - Show a per-tab blocked count in the address bar's shield icon. Clicking it toggles "allow this site".
 
 ## Lite mode
@@ -223,9 +242,12 @@ Steps 1 to 3 happen the moment a tab is **left**, while its page is still visibl
 ## Extensions
 
 - Enable with `CoreWebView2EnvironmentOptions.AreBrowserExtensionsEnabled = true`.
-- Load every subfolder of `%LOCALAPPDATA%\Wisp\Extensions` with `Profile.AddBrowserExtensionAsync`. Settings lists them with enable/disable/remove.
-- Disabled and removed extensions are remembered in the settings file. Remove takes one out of Wisp and leaves its folder on disk.
-- State the limits in Settings in plain words: unpacked folders only; editing the folder uninstalls it; no toolbar icon, badge or popup ([Microsoft docs](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2profile7)).
+- Load every subfolder of `%LOCALAPPDATA%\Wisp\Extensions` with `Profile.AddBrowserExtensionAsync`. The Extensions panel lists them with on/off, settings and remove.
+- **Installing:** on an extension's page in the Chrome Web Store or Edge Add-ons, Wisp shows a card "Add this extension to Wisp?". On a click it downloads the package from that store, checks that it's signed with the key the extension's id is made of (CRX3, RSA; anything else is refused), unpacks it into the folder and starts it. A `.crx`, a `.zip` or an unpacked folder can be added too. Nothing is downloaded without that click.
+- Edge's store sends its packages over plain http. That's allowed only for these signed files (`http::get(.., signed)`).
+- Wisp doesn't update extensions; adding one again gets the newest version.
+- Disabled extensions are remembered in the settings file. Remove deletes the files of one from a store and leaves any other folder on disk.
+- State the limits in the panel in plain words: a popup opens as a tab, no toolbar button or badge ([Microsoft docs](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2profile7)).
 
 ## Basic browser features (keep them small)
 
@@ -238,14 +260,16 @@ Steps 1 to 3 happen the moment a tab is **left**, while its page is still visibl
 - Fullscreen: honor `ContainsFullScreenElementChanged` by hiding the tab strip.
 - F12 opens DevTools for the live tab.
 - **Session restore**: on exit save every tab (as ghost state) to `%LOCALAPPDATA%\Wisp\session.json`. On launch, restore them all as ghosts and make only the last active one live. Fifty restored tabs should cost nothing. **Optional** (Settings, When Wisp starts: Bring my tabs back, the default, or Start with an empty tab): when off, no session file is written and the snapshots are deleted on exit. A restart after an update always brings the tabs back.
-- **Check for updates** (first item in Settings, and in the window menu): only on a click, never by itself. Asks `api.github.com` for the newest release of `app_info::REPO`, and if its tag is a higher version downloads `wisp.exe` from that release, checks length and SHA-256 against what GitHub states, renames the running exe to `.old` and puts the new one in its place. Then the button says Restart Wisp; Wisp doesn't restart by itself, because that could lose unsent text. Says "There is no update" otherwise. WinHTTP and BCrypt from the `windows` crate, no extra crate (`src/web/http.rs`, `src/update.rs`).
+- **Passwords**: after a sign-in Wisp asks whether to save it (Save, Not now, Never here). They're in `passwords.dat`, encrypted with Windows' DPAPI for this Windows account, read only when a page has a password field or the list is open. Filled in only on the exact host they were saved on and only over https (or this PC). With several accounts, the key in the address field chooses. The list (Settings, or the window menu) shows, copies and removes them; a copied one leaves the clipboard after 30 s and stays out of the clipboard history. Can be switched off.
+- **Stay signed in** (Settings, on by default): cookies that would end with the browser are kept in `signins.dat`, and an unloaded tab's `sessionStorage` in `Snapshots\<tabId>.tab`, both encrypted the same way. Switching it off deletes them.
+- **Check for updates** (first item in Settings, and in the window menu). **Look once a day** (on by default) only asks whether there's a newer version and shows the arrow; downloading always needs a click. Asks `api.github.com` for the newest release of `app_info::REPO`, and if its tag is a higher version downloads `wisp.exe` from that release, checks length and SHA-256 against what GitHub states, renames the running exe to `.old` and puts the new one in its place. Then the button in Settings says Restart Wisp. The arrow does all of it in one click and starts the new version, unless something is playing or downloading; then it waits for another click. Says "There is no update" otherwise. WinHTTP and BCrypt from the `windows` crate, no extra crate (`src/web/http.rs`, `src/update.rs`).
 - **Releases**: pushing a tag `vX.Y.Z` that matches `Cargo.toml` makes GitHub build, test and publish `wisp.exe` (`.github/workflows/release.yml`).
 - Optional "Make default browser" button in Settings that writes HKCU registration only and opens the Windows Default apps page. It must not run unless the user clicks it.
 
 ## Rules
 
-- No telemetry, no network calls of Wisp's own except the user's browsing and a click on Check for updates (the WebView2 Runtime updates itself through Windows, which keeps the engine patched).
-- Never store passwords or card fields in ghost state, session files or logs.
+- No telemetry, no network calls of Wisp's own except the user's browsing, the update question to GitHub (once a day unless switched off, or on a click), and an extension the user clicked to add (the WebView2 Runtime updates itself through Windows, which keeps the engine patched).
+- Never store passwords or card fields in ghost state, session files or logs. The one place for passwords is `passwords.dat`, encrypted, and only after the user clicked Save.
 - Snapshot cache: delete a tab's snapshot when the tab closes; cap the folder at 300 MB, oldest first.
 - A page's default background is white in dark mode too; pages without their own colours are black text on white paper.
 - Every WebView2 async call checks its HRESULT and has a failure path. Handle `ProcessFailed`: if a renderer crashes, turn affected tabs into ghosts with their last snapshot and a "Page crashed, click to reload" note. A crash of only an iframe's renderer leaves the tab alone; the engine shows that inside the page.
@@ -268,7 +292,7 @@ Verify each one yourself on the user's machine and report the numbers.
 9. **Lite mode**: a news article in Lite loads with scripts off (confirm `noscript` content shows) and its renderer uses clearly less memory than in Full; Ctrl+Shift+L flips it.
 10. **Session restore**: quit with 30 tabs open; relaunch; all 30 come back, only one is live, memory matches check 3.
 11. Kill a renderer from Task Manager: affected tabs become ghosts with the crash note, and Wisp keeps running.
-12. **Clean look**: a fresh window shows only tabs, the address field and the page. No toolbar row, bookmarks bar, start page content or status bar.
+12. **Clean look**: a fresh window shows only tabs, the address field, the page and the agreed buttons (see Design direction). No toolbar row, bookmarks bar, start page content or status bar.
 13. **Both tab layouts**: switch top ↔ side with Ctrl+Shift+S and in Settings, with 20 tabs open in mixed states. No tab reloads or changes state, order and selection are kept, and the choice survives a restart. Ctrl+B hides the sidebar and brings it back; it can also be an icon column. Hidden, it slides out when the pointer rests at the left edge and goes back when it leaves. Its width can be dragged. Both layouts stay usable at an 800 px wide window, at 100% and 200% scaling, in light and dark.
 14. **State indicator**: put tabs in every state (Live, Live in background, Paused, Unloaded, crashed). Take screenshots of the top layout, the side layout and the folded sidebar, convert them to greyscale, and confirm each state is still told apart by its badge alone. Tooltips name the state; Narrator reads it. A black and a white favicon can be made out in both themes and layouts.
 15. **UI cost**: with 50 tabs open, Wisp's own process (not counting WebView2 processes) stays under 30 MB, and the debug overlay shows no WebView2 renderer that isn't serving a page.
@@ -276,14 +300,19 @@ Verify each one yourself on the user's machine and report the numbers.
 17. **Movement**: with 40 tabs, each kind of movement has a median of one frame per screen refresh, and Wisp uses no measurable processor time once nothing moves. Rapid and interrupted commands leave nothing over or out of place (`tests/acceptance/motion.py`).
 18. **Tabs at the next start**: on, they come back with the same one visible; off, Wisp starts empty and keeps nothing on the disk (`checks.py tabs`).
 19. **Update**: a newer release is installed and Restart brings the tabs back; no release, an equal or older one says there's no update; a damaged or foreign download changes nothing (`checks.py update`).
-20. `cargo test` passes, covering the domain matcher, the tab state machine and the session file round trip. `cargo clippy` has no warnings.
+20. **Drag strip and buttons**: the window buttons are at the top right in both layouts; the strip over the page shows its line, moves the window and lets clicks through (`features.py strip corners`, `checks.py lite`).
+21. **Extensions**: one from a store, from a file; on/off, settings, remove, restart; a changed package is refused (`features.py exts`).
+22. **Split screen**, **new tabs**, **passwords**, **staying signed in**: `features.py split tabs passwords signins`.
+23. **Never frozen**: with Edge's browser process stopped, every command still answers at once (`tests/acceptance/frozen.py`).
+24. **Real number**: the memory shown equals the private working set Windows reports for the same processes.
+25. `cargo test` passes, covering the domain matcher, the tab state machine and the session file round trip. `cargo clippy` has no warnings.
 
 ### Results so far
 
-Measured 22 December 2026; the numbers are in `README.md`, the scripts in `tests/acceptance/`.
+Measured 22 December 2026 with version 0.3.0; the numbers are in `README.md`, the scripts in `tests/acceptance/`.
 
-- **Check 3 is not met as written.** Against a freshly started Wisp with one tab, 1 live + 29 unloaded was +30.8 % and +42.7 % in two runs (327 vs 250 and 321 vs 225 MB). Against the same session after closing those 29 tabs it was +2.2 % and +1.6 %, and a restored session of 30 tabs was no bigger than one tab. The rest is caches in Edge's GPU, browser and utility processes that neither the memory signal nor GPU switches free.
-- **Not tested:** a clean Windows account (check 1), Windows 10, Narrator by ear (check 14; the names were read through UI Automation), and a real hand on the mouse (the scripts send window messages).
+- **Check 3 is not met as written.** Against a freshly started Wisp with one tab, 1 live + 29 unloaded was +38 % and +65 % in two runs (105 vs 76 and 124 vs 75 MB). Against the same session after closing those 29 tabs it was -9.5 % and -3.1 %, and a restored session of 30 tabs was as big as one tab (76 MB). The rest is caches in Edge's shared processes.
+- **Not tested:** a clean Windows account (check 1), Windows 10, Narrator by ear (check 14; the names were read through UI Automation), a real hand on the mouse (check 20: the drag was followed up to handing it to Windows), and a real package from a store (check 21: both stores answered with a CRX3 file, but installing was tested with a self-made one).
 - The other checks passed.
 
 ## Sources used for the facts above

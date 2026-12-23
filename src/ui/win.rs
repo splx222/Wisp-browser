@@ -8,24 +8,30 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use windows::core::{w, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HLOCAL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0,
     WPARAM,
 };
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData, COPYDATASTRUCT,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, HeapOptimizeResources, HeapSetInformation, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    CreateMutexW, CreateWaitableTimerExW, GetCurrentThreadId, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, ShellExecuteW, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub type Proc = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -94,6 +100,36 @@ pub fn show(h: HWND, cmd: SHOW_WINDOW_CMD) {
 pub fn set_pos(h: HWND, after: Option<HWND>, r: RECT, flags: SET_WINDOW_POS_FLAGS) {
     // SAFETY: takes no pointers; a stale handle only returns an error.
     let _ = unsafe { SetWindowPos(h, after, r.left, r.top, r.right - r.left, r.bottom - r.top, flags) };
+}
+
+/// Cuts a hole into a window that's as big as `r`, for what the window below shows and does there.
+/// The windows inside, Edge's too, are cut with it.
+pub fn cut(h: HWND, r: RECT, hole: Option<RECT>) {
+    thread_local! {
+        static CUTS: std::cell::RefCell<Vec<(isize, RECT, RECT)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let whole = RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top };
+    let known = CUTS.with(|c| {
+        let mut c = c.borrow_mut();
+        let old = c.iter().position(|x| x.0 == h.0 as isize).map(|i| c.swap_remove(i));
+        // SAFETY: takes no pointers.
+        c.retain(|x| unsafe { IsWindow(Some(HWND(x.0 as _))) }.as_bool());
+        hole.into_iter().for_each(|o| c.push((h.0 as isize, whole, o)));
+        old.map(|x| (x.1, x.2)) == hole.map(|o| (whole, o))
+    });
+    if known {
+        return;
+    }
+    // SAFETY: the regions are ours; the window takes over the one it's given, the other is deleted.
+    unsafe {
+        let shape = hole.map(|o| {
+            let (all, part) = (CreateRectRgnIndirect(&whole), CreateRectRgnIndirect(&o));
+            CombineRgn(Some(all), Some(all), Some(part), RGN_DIFF);
+            let _ = DeleteObject(part.into());
+            all
+        });
+        SetWindowRgn(h, shape, true);
+    }
 }
 
 pub fn client(h: HWND) -> RECT {
@@ -191,10 +227,36 @@ pub fn present(h: HWND, dib: &Dib, at: POINT, size: (i32, i32), from: (i32, i32)
     let _ = unsafe { UpdateLayeredWindow(h, None, Some(&at), Some(&size), Some(dib.dc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA) };
 }
 
-/// Paints what's invalid now instead of when the message queue is empty.
+/// Paints what's invalid now instead of when the message queue is empty. Only this window:
+/// UpdateWindow also waits until every window inside has painted, the page's among them. That one
+/// belongs to Edge's process, so a busy Edge would freeze Wisp halfway through a movement.
 pub fn update(h: HWND) {
     // SAFETY: takes no pointers.
-    let _ = unsafe { UpdateWindow(h) };
+    let _ = unsafe { RedrawWindow(Some(h), None, None, RDW_UPDATENOW | RDW_NOCHILDREN) };
+}
+
+/// Whether the windows Edge's process put into `h` answer within `ms`. Moving the keyboard focus or
+/// closing a page waits for that process, however long it takes, so ask first.
+pub fn responds(h: HWND, ms: u32) -> bool {
+    struct Ask {
+        ms: u32,
+        ok: bool,
+    }
+    extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        // SAFETY: `l` is the `Ask` below, alive for the whole enumeration; the answer goes nowhere.
+        unsafe {
+            let a = &mut *(l.0 as *mut Ask);
+            if GetWindowThreadProcessId(h, None) != GetCurrentThreadId() {
+                a.ok = SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK | SMTO_ABORTIFHUNG, a.ms, None).0 != 0;
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut a = Ask { ms, ok: true };
+    // SAFETY: `a` outlives the synchronous enumeration.
+    let _ = unsafe { EnumChildWindows(Some(h), Some(each), LPARAM(&raw mut a as isize)) };
+    a.ok
 }
 
 /// Windows' "Animation effects" setting.
@@ -459,6 +521,11 @@ pub fn on_a_monitor(r: &RECT) -> bool {
 
 // ---- keyboard ----
 
+/// Whether the main mouse button is held right now, whichever window it was pressed in.
+pub fn mouse_down() -> bool {
+    // SAFETY: take no pointers.
+    unsafe { GetAsyncKeyState(if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON }.0.into()) < 0 }
+}
 pub fn key_down(vk: VIRTUAL_KEY) -> bool {
     // SAFETY: takes no pointers.
     unsafe { GetKeyState(vk.0.into()) < 0 }
@@ -482,6 +549,9 @@ pub fn create_edit(parent: HWND) -> HWND {
         Some(parent),
     );
     set_alpha(h, 255);
+    let hint = wide("Search or type an address");
+    // Also while it has the focus.
+    send(h, EM_SETCUEBANNER, 1, hint.as_ptr() as isize);
     h
 }
 
@@ -657,6 +727,86 @@ pub fn accent() -> u32 {
 }
 
 /// Opens a file, folder, URL or settings page with its default program.
+/// Locks data to this Windows account (`on`), or opens it again. Windows keeps the key.
+pub fn protect(data: &[u8], on: bool) -> Option<Vec<u8>> {
+    let from = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
+    let mut to = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `from` is only read; Windows allocates `to`, which is copied and freed here.
+    unsafe {
+        if on {
+            CryptProtectData(&from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut to).ok()?;
+        } else {
+            CryptUnprotectData(&from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut to).ok()?;
+        }
+        let out = std::slice::from_raw_parts(to.pbData, to.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(to.pbData.cast())));
+        Some(out)
+    }
+}
+
+/// The text on the clipboard.
+pub fn clipboard(owner: HWND) -> Option<String> {
+    // SAFETY: the clipboard is ours between open and close; its text ends with a null.
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT.0.into()).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g).cast::<u16>();
+            let s = (!p.is_null()).then(|| PCWSTR(p).to_string().ok()).flatten();
+            let _ = GlobalUnlock(g);
+            s
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+/// Puts a secret on the clipboard, kept out of Windows' clipboard history and cloud. Returns a
+/// number that says whether it's still there later. An empty one clears the clipboard.
+pub fn copy_secret(owner: HWND, s: &str) -> u32 {
+    // SAFETY: the clipboard is ours between open and close, and takes over the memory it's given.
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return 0;
+        }
+        let _ = EmptyClipboard();
+        let put = |format: u32, data: &[u16]| {
+            let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2) else { return };
+            let p = GlobalLock(g).cast::<u16>();
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                let _ = GlobalUnlock(g);
+                let _ = SetClipboardData(format, Some(HANDLE(g.0)));
+            }
+        };
+        if !s.is_empty() {
+            put(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")), &[0, 0]);
+            put(CF_UNICODETEXT.0.into(), &wide(s));
+        }
+        let _ = CloseClipboard();
+        GetClipboardSequenceNumber()
+    }
+}
+pub fn clipboard_number() -> u32 {
+    // SAFETY: takes no arguments.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Lets the user choose an extension package.
+pub fn pick_package(owner: HWND) -> Option<String> {
+    let kinds = [COMDLG_FILTERSPEC { pszName: w!("Extensions"), pszSpec: w!("*.crx;*.zip") }];
+    // SAFETY: a system dialog used on its own thread; the path it returns is copied and freed.
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetFileTypes(&kinds).ok()?;
+        d.SetTitle(w!("Add an extension")).ok()?;
+        d.Show(Some(owner)).ok()?;
+        let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0.cast()));
+        s
+    }
+}
+
 pub fn shell_open(target: &str) {
     let t = wide(target);
     // SAFETY: strings are null-terminated and outlive the call.

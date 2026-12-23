@@ -70,6 +70,10 @@ pub struct Tab {
     pub memory: Option<(u32, bool)>,
     /// Its main frame in the process list.
     pub frame: Option<u32>,
+    /// Typed into an empty tab, but not sent off yet.
+    pub draft: String,
+    /// Saved sign-ins for the form on its page.
+    pub keys: u8,
 }
 
 impl Tab {
@@ -107,6 +111,8 @@ impl Tab {
             lite: false,
             memory: None,
             frame: None,
+            draft: String::new(),
+            keys: 0,
         }
     }
 
@@ -131,7 +137,11 @@ impl Tab {
     pub fn exempt(&self) -> bool {
         let audio = self.audio || self.audio_ended.is_some_and(|t| t.elapsed().as_secs() < 10);
         let downloading = self.view.as_ref().is_some_and(|v| v.shared.downloading());
-        self.keep_alive || audio || downloading || self.fullscreen || self.devtools
+        self.keep_alive || audio || downloading || self.fullscreen || self.devtools || self.site_kept()
+    }
+    /// Its site is on the list of those that are never unloaded.
+    pub fn site_kept(&self) -> bool {
+        crate::block::matcher::host(self.url()).is_some_and(|h| crate::block::rules(|r| r.sites.get(&h).keep))
     }
 
     pub fn loaded(&self) -> bool {
@@ -197,6 +207,11 @@ impl TabList {
     pub fn fresh_id(&mut self) -> u64 {
         let top = self.list.iter().map(|t| t.id).chain(self.closed.iter().map(|t| t.1.id)).max().unwrap_or(0);
         self.next_id = self.next_id.max(top) + 1;
+        self.next_id
+    }
+
+    /// The id given out last.
+    pub fn newest(&self) -> u64 {
         self.next_id
     }
 

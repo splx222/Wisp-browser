@@ -1,6 +1,6 @@
-//! "Check for updates": asks GitHub for the newest release, downloads its `wisp.exe`, checks it
-//! and puts it in place of the running one. Only runs when the user clicks; nothing here is
-//! automatic, and nothing about the user is sent.
+//! Updates: asks GitHub for the newest release, downloads its `wisp.exe`, checks it and puts it in
+//! place of the running one. Looking happens once a day unless that's switched off in Settings;
+//! downloading and installing only after a click. Nothing about the user is sent.
 #![forbid(unsafe_code)]
 
 use crate::app_info::{options, REPO, VERSION};
@@ -20,6 +20,8 @@ pub enum Update {
     Checking,
     /// There's nothing newer.
     Newest,
+    /// There's a newer version, not downloaded yet.
+    Available(String),
     /// Version and per cent.
     Loading(String, u8),
     /// Installed, and used from the next start on.
@@ -34,9 +36,10 @@ impl Update {
     /// What Settings says about it.
     pub fn says(&self) -> String {
         match self {
-            Update::Idle => format!("You have Wisp {VERSION}. Wisp only looks for a new version when you click."),
+            Update::Idle => format!("You have Wisp {VERSION}."),
             Update::Checking => "Checking for a new version\u{2026}".into(),
             Update::Newest => format!("There is no update. Wisp {VERSION} is the newest version."),
+            Update::Available(v) => format!("Wisp {v} is available. You have {VERSION}."),
             Update::Loading(v, p) => format!("Wisp {v} is available. Downloading, {p} %"),
             Update::Ready(v) => format!("Wisp {v} is installed. Restart Wisp to use it; your tabs come back."),
             Update::Failed(why) => why.clone(),
@@ -70,15 +73,20 @@ fn newer(tag: &str, than: &str) -> bool {
     matches!((version(tag), version(than)), (Some(a), Some(b)) if a > b)
 }
 
+/// Whether there's a newer version, on a worker thread. Says nothing if not, or if it can't tell.
+pub fn look() -> Option<Update> {
+    attempt(&|_| (), false).ok().filter(|u| matches!(u, Update::Available(_)))
+}
+
 /// The whole update, on a worker thread. `tell` hears about every step.
 pub fn run(tell: impl Fn(Update)) {
-    tell(match attempt(&tell) {
+    tell(match attempt(&tell, true) {
         Ok(u) => u,
         Err(why) => Update::Failed(why.into()),
     });
 }
 
-fn attempt(tell: &impl Fn(Update)) -> Result<Update, &'static str> {
+fn attempt(tell: &impl Fn(Update), install_it: bool) -> Result<Update, &'static str> {
     const OFFLINE: &str = "Couldn't reach GitHub. Check your internet connection and try again.";
     const ODD: &str = "GitHub's answer didn't make sense. Try again later.";
     const BROKEN: &str = "The download was damaged, so nothing was changed. Try again.";
@@ -86,7 +94,7 @@ fn attempt(tell: &impl Fn(Update)) -> Result<Update, &'static str> {
         Some(test) => (test.clone(), test.clone()),
         None => ("https://api.github.com".into(), "https://github.com".into()),
     };
-    let (status, body) = http::get(&format!("{api}/repos/{REPO}/releases/latest"), 1 << 20, |_| ()).ok_or(OFFLINE)?;
+    let (status, body) = http::get(&format!("{api}/repos/{REPO}/releases/latest"), 1 << 20, false, |_| ()).ok_or(OFFLINE)?;
     match status {
         200 => {}
         // No release was ever published.
@@ -100,13 +108,16 @@ fn attempt(tell: &impl Fn(Update)) -> Result<Update, &'static str> {
     }
     let name = r.tag_name.trim_start_matches('v').to_string();
     let a = r.assets.into_iter().find(|a| a.name.eq_ignore_ascii_case(FILE)).ok_or("There is a new version, but its download isn't ready yet. Try again in a few minutes.")?;
+    if !install_it {
+        return Ok(Update::Available(name));
+    }
     // Only ever from this project's own releases.
     if !a.browser_download_url.starts_with(&format!("{files}/{REPO}/releases/download/")) {
         return Err(ODD);
     }
     tell(Update::Loading(name.clone(), 0));
     let mut last = 0;
-    let (status, exe) = http::get(&a.browser_download_url, MAX, |n| {
+    let (status, exe) = http::get(&a.browser_download_url, MAX, false, |n| {
         let p = (n * 100 / a.size.max(1)).min(100) as u8;
         if p >= last + 5 {
             last = p;

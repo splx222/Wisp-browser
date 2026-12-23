@@ -4,7 +4,9 @@
 pub mod history;
 pub mod session;
 pub mod settings;
+pub mod signins;
 pub mod sites;
+pub mod vault;
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::PathBuf;
@@ -30,6 +32,19 @@ pub fn save<T: Serialize>(name: &str, value: &T) {
             let _ = std::fs::rename(&tmp, path(name));
         }
     }
+}
+
+/// Writes a file only this Windows account can open.
+pub fn seal(name: &str, data: &[u8]) -> bool {
+    // One that can't be opened, say from another account, is kept aside rather than lost.
+    if path(name).exists() && unseal(name).is_none() {
+        let _ = std::fs::rename(path(name), path(&format!("{name}.bad")));
+    }
+    let tmp = path(&format!("{name}.tmp"));
+    crate::ui::win::protect(data, true).is_some_and(|d| std::fs::write(&tmp, d).is_ok() && std::fs::rename(&tmp, path(name)).is_ok())
+}
+pub fn unseal(name: &str) -> Option<Vec<u8>> {
+    crate::ui::win::protect(&std::fs::read(path(name)).ok()?, false)
 }
 
 pub fn remove(name: &str) {

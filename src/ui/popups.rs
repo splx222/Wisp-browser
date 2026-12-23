@@ -5,6 +5,7 @@
 use super::anim::{id, Key};
 use super::chrome::{badge_of, badges, describe, draw_icon, Look};
 use super::gfx::{Align, Canvas, Font, TITLE};
+use super::theme::Col;
 use super::{Act, Rect, Role};
 use crate::tabs::Tab;
 use crate::window::app::App;
@@ -173,4 +174,136 @@ pub fn draw_debug(app: &App, c: &mut Canvas) {
         let v = t.memory.map_or(String::new(), |(m, shared)| format!("{m} MB{}", if shared { " shared" } else { "" }));
         row(c, t.state.label(), &t.name(), &v, false);
     }
+}
+
+// ---- the list of extensions ----
+
+pub const EXTS_W: f32 = 320.0;
+const EXT_ROW: f32 = 46.0;
+
+pub fn exts_height(app: &App) -> f32 {
+    let n = app.extensions.len();
+    44.0 + if n == 0 { 44.0 } else { n.min(9) as f32 * EXT_ROW } + 48.0
+}
+
+/// A switch, its knob gliding from one side to the other.
+pub fn switch(app: &App, c: &mut Canvas, r: Rect, act: Act, name: &str, on: bool) {
+    let th = &app.theme;
+    let k = c.fx.on(Key::Select, id(act), on);
+    let hot = c.fx.on(Key::Hover, id(act), app.hover.is_some_and(|h| h.1 == act));
+    let b = Rect::new(r.x, r.y + (r.h - 18.0) / 2.0, 34.0, 18.0);
+    c.round(b, 9.0, th.text.alpha(0.14 + 0.06 * hot).mix(th.accent, k));
+    c.circle(b.x + 9.0 + 16.0 * k, b.y + 9.0, 5.5 + 0.5 * hot, th.dim.mix(th.panel, k));
+    c.node(b, act, Role::Choice, name, on);
+}
+
+pub fn draw_exts(app: &App, c: &mut Canvas) {
+    let th = &app.theme;
+    let tall = c.fx.ease(Key::H, id("exts"), exts_height(app));
+    frame(app, c, tall);
+    c.clip(Rect::new(0.0, 0.0, c.w, tall - 1.0));
+    c.text("Extensions", Rect::new(16.0, 12.0, 200.0, 22.0), super::gfx::FIELD, th.text);
+    let small = Font { size: 11.0, ..TITLE };
+    if app.extensions.is_empty() {
+        c.text("None yet. The Chrome Web Store has them, and Wisp adds them from there.", Rect::new(16.0, 40.0, c.w - 32.0, 36.0), TITLE.wrap(), th.dim);
+    }
+    for (i, e) in app.extensions.iter().take(9).enumerate() {
+        let i8 = i as u8;
+        let r = Rect::new(8.0, 42.0 + i as f32 * EXT_ROW, c.w - 16.0, EXT_ROW - 2.0);
+        let hot = c.fx.on(Key::Hover, id(Act::ExtOpen(i8)), e.main_page().is_some() && app.hover.is_some_and(|h| h.1 == Act::ExtOpen(i8)));
+        c.round(r, 6.0, th.hover.alpha(hot));
+        let on = e.state == crate::storage::settings::ExtState::On;
+        let lit = c.fx.on(Key::Opacity, id((&e.folder, "lit")), on && e.error.is_none());
+        c.faded(0.5 + 0.5 * lit, |c| {
+            let at = Rect::new(r.x + 10.0, r.y + 14.0, 16.0, 16.0);
+            match &e.icon {
+                Some(p) => c.icon(p, at, !on, 1.0),
+                None => c.glyph('\u{EA86}', at, 14.0, th.dim),
+            }
+            let w = r.w - 44.0 - 86.0;
+            c.text(&e.name, Rect::new(r.x + 36.0, r.y + 5.0, w, 18.0), TITLE, th.text);
+            c.text(e.error.as_deref().unwrap_or(e.reach), Rect::new(r.x + 36.0, r.y + 22.0, w, 17.0), small, th.dim);
+        });
+        if e.main_page().is_some() {
+            c.node(r, Act::ExtOpen(i8), Role::Button, format!("Open {}", e.name), false);
+        }
+        if e.options_page().is_some() {
+            small_button(app, c, Rect::new(r.right() - 78.0, r.y + 8.0, 28.0, 28.0), Act::ExtOptions(i8), '\u{E713}', &format!("Settings of {}", e.name));
+        }
+        switch(app, c, Rect::new(r.right() - 44.0, r.y, 34.0, r.h), Act::ExtToggle(i8), &format!("{} on", e.name), on);
+    }
+    c.unclip();
+    let y = tall - 44.0;
+    c.fill(Rect::new(0.0, y - 2.0, c.w, c.px), th.line);
+    let mut x = 10.0;
+    for (name, act) in [("Get extensions", Act::ExtStore), ("From a file", Act::ExtFile), ("Manage", Act::Section(super::Section::Extensions))] {
+        let w = c.g.measure(name, TITLE, 200.0).0 + 20.0;
+        text_button(app, c, Rect::new(x, y + 6.0, w, 28.0), act, name, false);
+        x += w + 2.0;
+    }
+}
+
+fn small_button(app: &App, c: &mut Canvas, r: Rect, act: Act, glyph: char, name: &str) {
+    let hot = c.fx.on(Key::Hover, id(act), app.hover.is_some_and(|h| h.1 == act));
+    c.round(r, 6.0, app.theme.hover.alpha(hot));
+    c.glyph(glyph, r, 13.0, app.theme.dim.mix(app.theme.text, hot));
+    c.node(r, act, Role::Button, name, false);
+}
+
+fn text_button(app: &App, c: &mut Canvas, r: Rect, act: Act, name: &str, main: bool) {
+    let th = &app.theme;
+    let hot = c.fx.on(Key::Hover, id(act), app.hover.is_some_and(|h| h.1 == act));
+    if main {
+        c.round(r, 6.0, th.accent.alpha(0.22 + 0.12 * hot));
+        c.outline(r, 6.0, th.accent, c.px);
+    } else {
+        c.round(r, 6.0, th.hover.alpha(hot));
+    }
+    c.text(name, r, TITLE.align(Align::Center), th.text);
+    c.node(r, act, Role::Button, name, false);
+}
+
+// ---- the small question ----
+
+pub const ASK_W: f32 = 330.0;
+
+/// Something Wisp asks or says in the page's upper right corner, without getting in the way.
+pub struct Ask {
+    pub title: String,
+    pub detail: String,
+    /// The first one is the one that's meant.
+    pub buttons: Vec<(&'static str, Act)>,
+}
+
+fn ask_texts(app: &App, a: &Ask) -> (f32, f32) {
+    let h = |s: &str, f: Font| if s.is_empty() { 0.0 } else { app.gfx.measure(s, f.wrap(), ASK_W - 32.0).1.ceil() };
+    (h(&a.title, super::gfx::FIELD), h(&a.detail, TITLE))
+}
+pub fn ask_height(app: &App, a: &Ask) -> f32 {
+    let (t, d) = ask_texts(app, a);
+    14.0 + t + if d > 0.0 { d + 4.0 } else { 0.0 } + if a.buttons.is_empty() { 14.0 } else { 54.0 }
+}
+
+pub fn draw_ask(app: &App, c: &mut Canvas, a: &Ask) {
+    let th = &app.theme;
+    frame(app, c, c.h);
+    let (t, d) = ask_texts(app, a);
+    let r = Rect::new(16.0, 14.0, c.w - 32.0, t);
+    c.text(&a.title, r, super::gfx::FIELD.wrap(), th.text);
+    c.text(&a.detail, Rect::new(16.0, 18.0 + t, c.w - 32.0, d), TITLE.wrap(), th.dim);
+    c.node(r, Act::Text(0), Role::Text, format!("{} {}", a.title, a.detail), false);
+    let mut x = 16.0;
+    for (i, (name, act)) in a.buttons.iter().enumerate() {
+        let w = c.g.measure(name, TITLE, 200.0).0 + 24.0;
+        text_button(app, c, Rect::new(x, c.h - 42.0, w, 28.0), *act, name, i == 0 && a.buttons.len() > 1);
+        x += w + 6.0;
+    }
+}
+
+/// How far down the strip reaches that moves the window, where the page goes up to the top.
+pub fn draw_line(c: &Canvas) {
+    let y = c.h - c.px;
+    // Light and dark side by side, so it can be made out on any page.
+    c.fill(Rect::new(0.0, y - c.px, c.w, c.px), Col(0xffffff, 0.28));
+    c.fill(Rect::new(0.0, y, c.w, c.px), Col(0x000000, 0.28));
 }

@@ -4,10 +4,10 @@ pub mod policy;
 
 use crate::web::ProcessInfo;
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
+use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA};
 
-/// One process and its private memory.
+/// One process and the memory only it uses, as Task Manager counts it.
 #[derive(Clone, Debug)]
 pub struct Measured {
     pub info: ProcessInfo,
@@ -39,19 +39,34 @@ impl Sample {
     }
 }
 
-/// `PrivateUsage` of a process, in KB. `None` once it's gone.
+/// Hands the memory a process doesn't use back to Windows. What it still needs it takes again at
+/// once; the rest, such as caches of closed pages, is compressed or written to the page file.
+pub fn give_back(pid: u32) {
+    // SAFETY: the handle is ours and closed here.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid) {
+            let _ = EmptyWorkingSet(h);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// The private working set of a process in KB: the RAM it really takes, and the number Task
+/// Manager shows. `PrivateUsage` also counts memory that was only reserved or sits in the page
+/// file, about twice as much; it's the fallback for a Windows 10 without the newer call.
+/// `None` once the process is gone.
 fn private_kb(pid: u32) -> Option<u64> {
-    let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
-    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    // SAFETY: the EX structure starts with the plain one and `size` says which it is; the handle
-    // is closed here.
+    let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+    // SAFETY: both structures start with the plain one, the second is the start of the first, and
+    // the size says which it is; the handle is closed here.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let r = GetProcessMemoryInfo(h, (&raw mut m).cast(), size);
+        let full = GetProcessMemoryInfo(h, (&raw mut m).cast(), size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32);
+        let r = full.clone().or_else(|_| GetProcessMemoryInfo(h, (&raw mut m).cast(), size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32));
         let _ = CloseHandle(h);
         r.ok()?;
+        Some(if full.is_ok() { m.PrivateWorkingSetSize as u64 } else { m.PrivateUsage as u64 } / 1024)
     }
-    Some(m.PrivateUsage as u64 / 1024)
 }
 
 #[cfg(test)]

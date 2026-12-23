@@ -55,6 +55,7 @@ pub enum Section {
     History,
     Downloads,
     Extensions,
+    Passwords,
 }
 
 /// Something the user can do. Also serves as the identity of what's under the pointer.
@@ -75,6 +76,19 @@ pub enum Act {
     CloseWindow,
     /// The draggable edge of the sidebar.
     Edge,
+    /// The gap between two pages side by side.
+    Divider,
+    /// The search field in the middle of an empty tab.
+    Home,
+    /// Two pages side by side, or back to one.
+    Split,
+    /// The list of extensions.
+    ExtMenu,
+    Downloads,
+    /// The arrow that's only there when there's a newer Wisp.
+    Upgrade,
+    /// The key in the address field: sign-ins for this site.
+    Key,
     Section(Section),
     Unload(u8),
     Budget(i32),
@@ -95,6 +109,24 @@ pub enum Act {
     ExtensionFolder,
     ExtToggle(u8),
     ExtRemove(u8),
+    ExtOpen(u8),
+    ExtOptions(u8),
+    ExtStore,
+    ExtFile,
+    /// The buttons of the small question over the page.
+    AskAdd,
+    AskSave,
+    AskNever,
+    AskClose,
+    AutoUpdate(bool),
+    SavePasswords(bool),
+    StaySigned(bool),
+    LoginShow(u16),
+    LoginCopy(u16),
+    LoginRemove(u16),
+    /// Puts the visible site on the list of those that are never unloaded.
+    KeepSite,
+    UnkeepSite(u16),
     Visit(u32),
     ClearHistory,
     Download(u32),

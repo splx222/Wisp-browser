@@ -3,6 +3,7 @@
 mod app_info;
 mod block;
 mod budget;
+mod ext;
 mod ghost;
 mod storage;
 mod tabs;

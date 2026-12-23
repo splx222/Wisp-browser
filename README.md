@@ -1,8 +1,10 @@
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg"><img src="assets/logo-light.svg" width="96" alt="Wisp logo"></picture>
+
 # Wisp
 
 A tiny Windows browser where only the tab you're looking at is alive.
 
-Wisp uses the Microsoft Edge WebView2 Runtime that Windows already has, so the program itself is one 1.3 MB file. When you leave a tab, Wisp saves a picture of it, its address, its history, the scroll position and what you typed, and then closes the page completely. Click the tab and you see the picture at once while the page loads again underneath.
+Wisp uses the Microsoft Edge WebView2 Runtime that Windows already has, so the program itself is one 1.5 MB file. When you leave a tab, Wisp saves a picture of it, its address, its history, the scroll position and what you typed, and then closes the page completely. Click the tab and you see the picture at once while the page loads again underneath.
 
 ## Download
 
@@ -12,13 +14,37 @@ The file isn't signed, so Windows may say "Windows protected your PC" the first 
 
 ## Updates
 
-Settings (Ctrl+comma), **Check for updates**, or right-click an empty part of the frame. If there is a newer release here, Wisp downloads it, checks it against the hash GitHub gives for it, and puts it in its own place. **Restart Wisp** then starts the new version and brings your tabs back. If there is nothing newer, it says so.
+When there is a newer release here, an arrow appears at the bottom left of the sidebar (with tabs across the top, at the right end of the address row). Click it: Wisp downloads the new version, checks it against the hash GitHub gives for it, puts it in its own place and starts it with your tabs. If something is playing or downloading, it waits for a second click before it restarts.
 
-Wisp never looks by itself, only when you click.
+To know about new versions, Wisp asks GitHub shortly after it starts and once a day. It only asks; nothing is downloaded until you click. Settings, **Look once a day**, switches that off. **Check for updates** there looks right away.
 
 ## Your tabs next time
 
 Wisp saves your tabs when you close it and brings them back at the next start, all of them unloaded except the one you were looking at. Settings, When Wisp starts, **Start with an empty tab** switches that off; then no tabs are kept on the disk. Closing the last tab with Ctrl+W or its cross closes Wisp too, and that tab doesn't come back.
+
+## The window
+
+- **Move it** by dragging the top 32 px, anywhere from left to right. Over a page that strip is invisible; a faint line shows where it ends when you point at it. Clicks still reach the page, and videos keep playing while you drag.
+- **New tab** (Ctrl+T, or the + after your tabs) is just the logo and a search field. It uses no engine, so you can open as many as you like. Paste several addresses into the field at once and each gets its own tab.
+- **Split screen**: the split button or Ctrl+Shift+E puts a second page beside the one you see, or right-click a tab and choose **Open beside this page**. Drag the gap between them. The same button goes back to one page.
+- **Downloads** is the button at the bottom right of the sidebar.
+- **Never unload**: right-click a tab and choose Never unload to keep a site running in the background. Settings has the list.
+
+With tabs across the top, the same buttons sit at the right end of the address row.
+
+## Extensions
+
+Click the puzzle piece at the top left, then **Get extensions**. On an extension's page in the Chrome Web Store or Edge Add-ons, Wisp asks whether to add it; the store's own button doesn't work here. A `.crx` file, a `.zip` or an unpacked folder can be added too. The same menu opens an extension, its settings, and switches it on or off.
+
+Wisp checks a store package's signature before it unpacks it. It doesn't update extensions by itself: add one again for the newest version.
+
+## Passwords and staying signed in
+
+After you sign in somewhere, Wisp asks whether to save the password. Saved ones are filled in only on the exact site they came from. With several accounts, the key in the address field lets you choose. Settings, **Passwords** lists them, copies and removes them.
+
+Some sites forget you when a browser closes. **Stay signed in** (Settings) keeps those sign-ins too, also for tabs that were unloaded. A site can still sign you out on its own side.
+
+Both are kept only on this PC, encrypted for your Windows account. Anyone who can use that account, or a program running in it, can use them too.
 
 ## Tab states
 
@@ -36,11 +62,14 @@ Hover over a tab to see its state in words.
 - One heavy live tab (YouTube, Discord, Figma) still takes roughly 200–300 MB. Wisp saves memory on all the *other* tabs.
 - WebView2's browser and GPU processes stay as long as any tab is live. Wisp can't go below that.
 - Edge's shared processes keep some caches after pages are gone, tens of MB in a long session. Restarting Wisp clears them.
+- When nothing has loaded for 15 seconds, Wisp asks Windows to take back the memory that Edge's shared processes aren't using. Windows compresses it or writes it to the page file. The memory figure drops a lot then, and climbs again when you open the next page.
 - An unloaded tab **reloads** when you come back. Video position and unsent text in rich editors (Discord, Google Docs) are lost unless the site saves them. Text in ordinary fields and the scroll position come back. Password, card and one-time-code fields are never saved.
 - Pages that were the result of sending a form are not sent again by themselves. Wisp shows a Reload button instead.
 - The RAM budget never touches the tab you see, tabs with sound, "Keep alive" tabs or running downloads. If those alone are over the budget, the total stays over it.
 - When the total is over budget and no tab is left to unload, Wisp stops the background workers of all sites. Sites start them again when they need them.
-- Extensions load only as unpacked folders and have no toolbar icon, badge or popup.
+- WebView2 gives extensions no toolbar button, badge or popup window. Wisp opens an extension's popup as a tab instead, and extensions that need more than that may not work.
+- In a split screen both pages are live, so it takes the memory of two.
+- On a site in Lite mode, the page starts below the strip that moves the window, because it runs no scripts that could share it.
 - The WebView2 Runtime is needed. Windows 11 has it, and nearly every Windows 10 PC. If it's missing, Wisp shows a button to Microsoft's download page.
 
 ## Shortcuts
@@ -54,6 +83,7 @@ Hover over a tab to see its state in words.
 | Alt+Left, Alt+Right, F5 | Back, forward, reload |
 | Ctrl+wheel, Ctrl+0 | Zoom, reset zoom |
 | Ctrl+Shift+S | Tabs across the top or down the side |
+| Ctrl+Shift+E | Split screen, or back to one page |
 | Ctrl+B | Hide the sidebar, or bring it back |
 | Ctrl+Shift+L | Lite mode (scripts, fonts and media off) for this site |
 | Ctrl+H, Ctrl+J, Ctrl+comma | History, downloads, settings |
@@ -61,17 +91,17 @@ Hover over a tab to see its state in words.
 | F12 | Developer tools |
 | Esc | Close a panel |
 
-Right-click a tab for Pin, Keep alive, Unload now, Lite mode and Close. Right-click an empty part of the frame for the rest.
+Right-click a tab for Pin, Keep alive, Never unload, Unload now, Lite mode, Open beside this page and Close. Right-click an empty part of the frame for the rest.
 
 ## The sidebar
 
 With tabs down the side (Ctrl+Shift+S):
 
 - **Wider or narrower:** drag its edge, from 160 to 480 px. Double-click the edge for the usual width. Pull it in very far and only the icons stay.
-- **Hide it:** Ctrl+B, or the button at its top left that shows when you point at the sidebar. The page then fills the window.
+- **Hide it:** Ctrl+B, or the button at its top left. The page then fills the window.
 - **While it's hidden:** point at the window's left edge and it slides out over the page. Move away and it goes back. It stays while you type an address or have a menu open. Ctrl+B while it's out keeps it there.
 
-While it's hidden, the window has no visible title bar: to move the window, let the sidebar slide out and drag its empty top row. In this layout the window's top edge can only be dragged to resize where the sidebar is.
+In this layout the window's top edge can only be dragged to resize where the sidebar is.
 
 ## Light and dark
 
@@ -126,33 +156,40 @@ Everything is in `%LOCALAPPDATA%\Wisp`:
 | | |
 |---|---|
 | `Profile` | WebView2's cookies, logins and cache |
-| `Snapshots` | Pictures of unloaded tabs, at most 300 MB, deleted with their tab |
-| `Extensions` | Put unpacked extension folders here |
+| `Snapshots` | Pictures of unloaded tabs, and their encrypted sign-in state, at most 300 MB, deleted with their tab |
+| `Extensions` | Your extensions, one folder each |
+| `passwords.dat` | Saved passwords, encrypted for your Windows account |
+| `signins.dat` | Sign-ins that would end with the browser, encrypted the same way |
 | `blocklist.txt` | Your own list of domains to block, one per line |
 | `session.json`, `history.json`, `settings.json`, `sites.json` | Open tabs, history, settings, and Lite and allowed sites |
 
-Wisp's own code sends nothing anywhere by itself: no telemetry, no search suggestions. Only a click on Check for updates asks GitHub for the newest release, with nothing about you or your PC in the request. The Edge engine underneath still has its Microsoft services, such as SmartScreen, which checks sites and downloads for known threats. Wisp leaves that on.
+Wisp has no telemetry and no search suggestions. Its own code goes online for two things only: asking GitHub for the newest release (once a day unless you switch it off, with nothing about you or your PC in the request), and fetching an extension you clicked to add. The Edge engine underneath still has its Microsoft services, such as SmartScreen, which checks sites and downloads for known threats. Wisp leaves that on.
 
 `--data-dir=PATH` uses another folder. `--automation` is for the test scripts.
 
 ## Measured
 
-On one Windows 11 laptop (build 26300, WebView2 159.0.4402.78) on 22 December 2026, with the scripts in `tests/acceptance`. Memory is private memory of Wisp and all its WebView2 processes together.
+On one Windows 11 laptop (build 26300, WebView2 159.0.4402.78) on 22 December 2026, with the scripts in `tests/acceptance`. Memory is the private working set of Wisp and all its WebView2 processes together, the figure Task Manager shows. Versions before 0.3 counted reserved memory too and showed about twice as much, so don't compare their numbers with these.
 
 | | |
 |---|---|
-| Program size | 1.3 MB |
-| One tab (freshly started) | 225 MB |
-| The same tab + 29 unloaded, after opening all 30 sites | 321 MB (**+42.7 %, the goal was within 15 %**; an earlier run gave 250 and 327 MB, +30.8 %) |
-| The same session after closing those 29 tabs | 316 MB, so the 29 tabs cost 5 MB |
-| Wisp restarted with all 30 tabs | 229 MB |
-| 20 heavy sites opened quickly, budget 600 MB | Peaks of 756, 893 and 764 MB in three runs while opening; back under 600 MB at most 2.1 s after the last one |
-| Wisp's own process with 50 tabs | 15 MB |
-| Snapshot on screen after clicking an unloaded tab | 13–71 ms |
-| Back to a paused tab | 25–40 ms, no reload |
-| Animations with 40 tabs, 144 Hz screen | One frame every 7 ms (median) for each of 15 movements, worst single gap 17.5 ms |
+| Program size | 1.5 MB |
+| One tab, a Wikipedia article, once quiet | 76 MB |
+| The same tab + 29 unloaded, after opening all 30 sites | 105 MB (+38 %, **the goal was within 15 %**; an earlier run gave 124 MB) |
+| The same session after closing those 29 tabs | 116 MB, so the 29 tabs themselves cost nothing that can be measured |
+| Wisp restarted with all 30 tabs | 76 MB |
+| The same without the hand-back described under Limits | 188 MB for one tab, 298 MB for 30 |
+| 20 heavy sites opened quickly, budget 600 MB | Peak of 811 MB while opening, under 600 MB from the last one on |
+| Wisp's own process with 50 tabs | 12 MB |
+| Only empty tabs, no page open | 11 MB in all |
+| Snapshot on screen after clicking an unloaded tab | 24–38 ms |
+| Back to a paused tab | 25 ms, no reload |
+| Any command while Edge's process hangs completely | Answered within 61 ms |
+| Animations with 40 tabs, 144 Hz screen | One frame every 7 ms (median) for each of 15 movements, worst single gap 16.4 ms |
 | Processor use while nothing moves | None measurable |
-| CNN front page, full and Lite | 154 MB and 70 MB for the page's process |
+| CNN front page, full and Lite | 119 MB and 63 MB for the page's process |
+
+"Once quiet" means at least 15 seconds after the last page loaded. While you browse, expect 200 to 400 MB with a heavy page open.
 
 Totals for the same pages vary by some tens of MB from run to run, because the live sites change.
 
@@ -163,9 +200,15 @@ python tests/acceptance/checks.py C:\some\folder revive switch audio blocking li
 ```
 
 ```powershell
+python tests/acceptance/features.py C:\some\folder strip exts split tabs passwords signins corners
+```
+
+```powershell
 python tests/acceptance/memory.py C:\some\folder flat
 ```
 
 `motion.py` (peek, resize, themes, field, rapid, smooth) covers the sidebar, the themes and the animations.
 
-Not tested: Windows 10, a clean Windows account, Narrator by ear, and a real hand on the mouse. The scripts send Wisp's windows the same messages a mouse and keyboard would.
+`frozen.py answers` stops Edge's process and checks that Wisp still answers; `frozen.py number` compares the memory shown with Windows' own count.
+
+Not tested: Windows 10, a clean Windows account, Narrator by ear, a real hand on the mouse (so dragging the window by its top strip was only checked up to the point where Windows takes over), and installing a real extension from a store (a self-made signed package from a local test server was used). The scripts send Wisp's windows the same messages a mouse and keyboard would.

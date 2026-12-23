@@ -38,6 +38,7 @@ def icon(name):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     hits = []
+    crx = b""
 
     def reply(self, body, kind="text/html; charset=utf-8", code=200):
         body = body.encode() if isinstance(body, str) else body
@@ -48,6 +49,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         Handler.hits.append("POST " + self.path)
+        if self.path == "/in":
+            return self.do_GET()
         self.reply("<title>Posted</title><h1>Thanks</h1>")
 
     def do_GET(self):
@@ -61,6 +64,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(SOUND, "audio/wav")
         elif path == "/audio":
             self.reply(head + "<h1>Sound</h1><audio id=a src=/a.wav controls loop></audio>")
+        elif path == "/login":  # Remembers the visitor in a cookie that ends with the browser, and the tab in session storage.
+            who = "in" if "who=me" in self.headers.get("Cookie", "") else "out"
+            self.reply(head + f"""<h1 id=who>{who}</h1><p id=tab></p><form action=/in method=post><input id=u name=u type=email autocomplete=username>
+<input id=p name=p type=password><button id=go>Sign in</button></form><script>tab.textContent=sessionStorage.tab||'none'</script>""")
+        elif path == "/in":
+            self.send_response(200); self.send_header("Set-Cookie", "who=me; HttpOnly; Path=/"); self.send_header("Content-Type", "text/html")
+            body = b"<title>Welcome</title><h1>Welcome</h1><script>sessionStorage.tab='signed-in'</script>"
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif path == "/strip":  # Goes up to the very top, with something to press and to type in there.
+            self.reply(head + """<style>body{margin:0;background:#234;color:#fff}#b,#i,#a{position:absolute;top:4px;height:20px}#b{left:200px;width:120px}#i{left:400px;width:120px}#a{left:560px}</style>
+<button id=b>Press</button><input id=i><a id=a href=/>link</a><h1 style=padding:60px>Video</h1><script>n=0;m=0;b.onclick=()=>document.title='pressed '+ ++n;setInterval(()=>m++,50)</script>""")
+        elif path.startswith("/crx/"):
+            self.reply(Handler.crx, "application/x-chrome-extension")
         elif path == "/form":
             self.reply(head + FORM + "<div style=height:4000px></div>")
         elif path == "/slow":

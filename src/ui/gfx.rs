@@ -109,8 +109,8 @@ pub struct Gfx {
     epoch: Cell<u32>,
     tile: RefCell<Option<ID2D1PathGeometry>>,
     fonts: RefCell<Vec<(Font, IDWriteTextFormat)>>,
-    /// One for the top strip, one for the sidebar, one for the stage.
-    dibs: [RefCell<Option<Dib>>; 3],
+    /// One for the top strip, one for the sidebar, one for the stage, one for the window's buttons.
+    dibs: [RefCell<Option<Dib>>; 6],
     pub family: &'static str,
     icons: &'static str,
 }

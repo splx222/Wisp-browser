@@ -2,22 +2,25 @@
 //! Tab lifecycle lives in `views.rs`, mouse and text input in `pointer.rs`.
 
 use super::keys::Action;
-use super::{later, post, with_app, Event, POPUP, WM_FRAME};
+use super::extras::Asked;
+use super::split::Split;
+use super::{later, post, when_ready, with_app, Event, POPUP, WM_FRAME};
 use crate::app_info;
 use crate::block;
-use crate::budget::{policy, Sample};
+use crate::ext::{self, Extension};
+use crate::budget::{self, policy, Sample};
 use crate::ghost::cache;
 use crate::storage::history::History;
 use crate::storage::session::Session;
 use crate::update::Update;
-use crate::storage::settings::{ThemeChoice, ExtState, Layout, Settings, Sidebar, UnloadAfter, MIN_BUDGET, SEARCH, SIDEBAR};
+use crate::storage::settings::{ThemeChoice, Layout, Settings, Sidebar, UnloadAfter, MIN_BUDGET, SEARCH, SIDEBAR};
 use crate::tabs::state::State;
 use crate::tabs::{Tab, TabList};
-use crate::ui::anim::{Spring, Table, STILL};
+use crate::ui::anim::{id, Key, Spring, Table, STILL};
 use crate::ui::chrome::{self, Closing, Drag, Face, Shape};
 use crate::ui::gfx::{Gfx, Icon, FIELD};
-use crate::ui::popups::{self, CardText};
-use crate::ui::stage::Stage;
+use crate::ui::popups::{self, Ask, CardText};
+use crate::ui::stage::{self, Stage};
 use crate::ui::theme::{Col, Theme};
 use crate::ui::win::{self, Dib, MenuItem};
 use crate::ui::{panels, Act, Node, Rect, Section};
@@ -40,6 +43,7 @@ pub const T_PEEK: usize = 8;
 pub const T_WATCH: usize = 9;
 const T_EDIT: usize = 20;
 pub const T_EXIT: usize = 11;
+pub const T_READY: usize = 12;
 
 /// How close to the window's left edge the pointer calls the hidden sidebar.
 const EDGE: f32 = 6.0;
@@ -55,6 +59,16 @@ pub enum Kind {
     Card,
     Debug,
     Peek,
+    /// The list of extensions under its button.
+    Exts,
+    /// A small question or answer in the page's corner.
+    Ask,
+    /// The faint line under the strip that moves the window.
+    Line,
+}
+
+impl Kind {
+    const ALL: [Kind; 8] = [Kind::Panel, Kind::Finder, Kind::Card, Kind::Debug, Kind::Peek, Kind::Exts, Kind::Ask, Kind::Line];
 }
 
 /// One of the owned windows over the page. Each is a picture with its own transparency, so sliding
@@ -80,15 +94,6 @@ pub enum EnvState {
     None,
     Creating,
     Ready(Env),
-}
-
-/// An extension folder and what became of it.
-pub struct Extension {
-    pub folder: String,
-    pub name: String,
-    pub state: ExtState,
-    pub id: Option<String>,
-    pub error: Option<String>,
 }
 
 pub struct Press {
@@ -132,19 +137,54 @@ pub struct App {
     pub env: EnvState,
     pub sample: Sample,
     pub peak_mb: u32,
+    /// The figure in the memory pill.
+    pub shown_mb: u32,
     pub downloads: Vec<DownloadInfo>,
     pub extensions: Vec<Extension>,
-    pub ext_loaded: bool,
+    /// The folder that was just added, until the engine has said yes or no.
+    pub ext_new: Option<String>,
+    pub exts: Option<Pop>,
+    /// When its list was closed; a click on its button closes it too and mustn't open it again.
+    pub exts_left: Option<Instant>,
+    /// The store page that was already asked about.
+    pub store_seen: Option<ext::Source>,
+    pub ask: Option<Pop>,
+    pub asked: Option<(Ask, Asked)>,
+    pub ask_until: u64,
+    pub line: Option<Pop>,
+    pub grip_said: i32,
+    /// Site and name of every saved sign-in, while their list is open, and the one that's shown.
+    pub logins: Vec<(String, String)>,
+    pub login_shown: Option<(usize, String)>,
+    /// A password on the clipboard: which, Windows' number for it, and when it goes.
+    pub copied: Option<(usize, u32, u64)>,
+    /// The browser process that already has the cookies of last time.
+    pub signed_into: u32,
+    /// At the end: the cookies are still on their way to the disk.
+    pub signing_off: bool,
+    /// A download runs, or finished and wasn't looked at.
+    pub download_news: bool,
+    /// The arrow was clicked: restart as soon as the update is in place.
+    pub upgrading: bool,
     /// What Edge's tracking prevention is set to; unknown until the first page.
     pub tracking: Option<bool>,
     /// When to ask the browser to drop the caches of closed pages.
     pub purge_at: Option<u64>,
     pub purge_deep: bool,
+    /// When Edge's shared processes hand back what they don't use.
+    pub rest_at: Option<u64>,
     pub purged_hard: u64,
+    pub unloaded_at: u64,
     /// A tab was unloaded at this second; its service worker may still hold a renderer.
     pub workers_since: Option<u64>,
 
-    pub stage: Stage,
+    /// What covers the left or only page, and the right one.
+    pub stages: [Stage; 2],
+    pub split: Option<Split>,
+    /// Where the gap between two pages is being dragged to.
+    pub divider_to: Option<f32>,
+    /// A page was clicked, so it has the keyboard already.
+    pub page_took_focus: bool,
     /// Where the page goes, in the main window.
     pub page: Rect,
     pub nodes: Vec<Node>,
@@ -158,6 +198,8 @@ pub struct App {
     travel: Option<(f32, f32)>,
     fx_strip: Table,
     fx_side: Table,
+    fx_buttons: Table,
+    fx_gap: Table,
     /// Where the sidebar's edge is being dragged to; applied once per frame.
     pub edge_to: Option<f32>,
     /// A strip at the window's left edge that notices the pointer while the sidebar is hidden.
@@ -174,6 +216,8 @@ pub struct App {
     last_frame: Option<Instant>,
     /// A test moves time by hand.
     pub manual: bool,
+    /// A test on its own desktop wants the focus to work as usual.
+    pub loud: bool,
     pub frames: Frames,
 
     pub panel: Option<Pop>,
@@ -207,6 +251,8 @@ pub struct App {
 
     pub edit: HWND,
     pub editing: bool,
+    /// In the middle of an empty tab rather than in the frame.
+    pub home: bool,
     /// Since when the EDIT is there. Windows first shows it without its letters.
     edit_since: Option<Instant>,
     /// What the user typed, without the completed rest.
@@ -237,8 +283,8 @@ impl Pop {
     }
     fn new(kind: Kind, main: HWND) -> Pop {
         let extra = match kind {
-            Kind::Card => WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            Kind::Debug => WS_EX_NOACTIVATE,
+            Kind::Card | Kind::Line => WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            Kind::Debug | Kind::Ask => WS_EX_NOACTIVATE,
             _ => WINDOW_EX_STYLE(0),
         };
         let hwnd = win::create(POPUP, "", WS_POPUP | WS_CLIPCHILDREN, WS_EX_TOOLWINDOW | WS_EX_LAYERED | extra, RECT::default(), Some(main));
@@ -255,6 +301,9 @@ impl Pop {
             dirty: Cell::new(true),
             fades: false,
         }
+    }
+    pub fn redraw(&self) {
+        self.dirty.set(true);
     }
 }
 
@@ -294,15 +343,36 @@ impl App {
             env: EnvState::None,
             sample: Sample::take(Vec::new()),
             peak_mb: 0,
+            shown_mb: 0,
             downloads: Vec::new(),
             extensions: Vec::new(),
-            ext_loaded: false,
+            ext_new: None,
+            exts: None,
+            exts_left: None,
+            store_seen: None,
+            ask: None,
+            asked: None,
+            ask_until: 0,
+            line: None,
+            grip_said: 0,
+            logins: Vec::new(),
+            login_shown: None,
+            copied: None,
+            signed_into: 0,
+            signing_off: false,
+            download_news: false,
+            upgrading: false,
             tracking: None,
             purge_at: None,
             purge_deep: false,
+            rest_at: None,
             purged_hard: 0,
+            unloaded_at: 0,
             workers_since: None,
-            stage: Stage::new(main),
+            stages: [Stage::new(main), Stage::new(main)],
+            split: None,
+            divider_to: None,
+            page_took_focus: false,
             page: Rect::default(),
             nodes: Vec::new(),
             panel: None,
@@ -313,6 +383,8 @@ impl App {
             travel: None,
             fx_strip: Table::default(),
             fx_side: Table::default(),
+            fx_buttons: Table::default(),
+            fx_gap: Table::default(),
             edge_to: None,
             edge,
             edge_armed: true,
@@ -322,6 +394,7 @@ impl App {
             leaving: Vec::new(),
             last_frame: None,
             manual: false,
+            loud: false,
             frames: Frames::default(),
             section: Section::Settings,
             panel_focus: None,
@@ -345,6 +418,7 @@ impl App {
             spun: 0.0,
             edit: win::create_edit(main),
             editing: false,
+            home: false,
             edit_since: None,
             typed: String::new(),
             completions: Vec::new(),
@@ -369,6 +443,9 @@ impl App {
         let opt = app_info::options();
         self.make_font();
         self.find_extensions();
+        if !self.settings.stay_signed {
+            crate::storage::signins::forget();
+        }
         let mut session = Session::load();
         if !self.settings.restore_tabs && !session.resume {
             session = Session::default();
@@ -385,6 +462,8 @@ impl App {
         }
         cache::trim(&self.tabs.ids());
         let last = self.tabs.list.get(session.active).map(|t| t.id);
+        let at = |i: usize| self.tabs.list.get(i).map(|t| t.id);
+        self.split = session.split.and_then(|(a, b, r)| Some(Split::new(at(a)?, at(b).filter(|_| a != b)?, r.clamp(0.2, 0.8))));
 
         let (main, max) = (self.main, self.settings.maximized);
         later(move || {
@@ -452,7 +531,7 @@ impl App {
     pub fn is_peek(&self, h: HWND) -> bool {
         self.peek.as_ref().is_some_and(|p| p.hwnd == h)
     }
-    fn is_still(&self) -> bool {
+    pub fn is_still(&self) -> bool {
         self.strip.done() && self.side.done() && self.side_w.done() && self.fold.done()
     }
 
@@ -504,6 +583,7 @@ impl App {
         self.place_page(true);
         self.place_popups();
         self.place_edit();
+        self.grip_changed();
         self.redraw();
         self.kick();
     }
@@ -539,31 +619,38 @@ impl App {
         let c = win::client(self.main);
         RECT { right: c.right.max(r.left), bottom: c.bottom.max(r.top), ..r }
     }
+    /// The part of something at `r` that the window's buttons need, counted from its corner.
+    pub fn hole(&self, r: RECT) -> Option<RECT> {
+        let b = self.buttons_px();
+        let h = RECT { left: b.left.max(r.left) - r.left, top: b.top.max(r.top) - r.top, right: b.right.min(r.right) - r.left, bottom: b.bottom.min(r.bottom) - r.top };
+        (h.right > h.left && h.bottom > h.top).then_some(h)
+    }
     /// The part of the window left for the page right now.
     fn page_now(&self) -> Rect {
         let ((x, y), (w, h)) = (self.origin(), self.size());
         Rect::new(x, y, (w - x).max(0.0), (h - y).max(0.0))
     }
 
-    /// Moves the page and the stage along; with `size` also lays the page out again.
-    fn place_page(&self, size: bool) {
-        let r = self.page_px();
-        let stage = self.stage.hwnd;
-        let view = self.tabs.current().and_then(|t| Some((t.host?, t.view.clone())));
+    /// Moves the pages and their stages along; with `size` also lays the pages out again.
+    pub fn place_page(&self, size: bool) {
         let keep = if size { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOSIZE };
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | keep;
-        later(move || {
-            win::set_pos(stage, None, r, flags);
+        for id in self.shown() {
+            let r = self.tab_px(id);
+            let stage = self.stages[self.pane(id)].hwnd;
+            self.put(stage, r, flags, false);
             if size {
-                win::invalidate(stage, None);
+                later(move || win::invalidate(stage, None));
             }
-            if let Some((host, view)) = view {
-                win::set_pos(host, None, r, flags);
-                if let (true, Some(v)) = (size, view) {
-                    v.set_bounds(r.right - r.left, r.bottom - r.top);
-                }
+            let Some((host, view)) = self.tabs.get(id).and_then(|t| Some((t.host?, t.view.clone()))) else { continue };
+            self.put(host, r, flags, false);
+            if let (true, Some(v)) = (size, view) {
+                later(move || v.set_bounds(r.right - r.left, r.bottom - r.top));
             }
-        });
+        }
+        if self.split_shown().is_some() {
+            win::invalidate(self.main, Some(self.divider_px()));
+        }
     }
 
     /// The frame has arrived: the page gets its final size, and what's out of sight is forgotten.
@@ -571,12 +658,15 @@ impl App {
         self.travel = None;
         self.forget_hidden();
         self.place_page(true);
-        if let Some(v) = self.tabs.current().and_then(|t| t.view.clone()) {
-            later(move || v.moved());
-        }
+        self.tell_moved();
         self.place_popups();
         self.place_edit();
         self.redraw();
+    }
+    fn tell_moved(&self) {
+        for v in self.shown().into_iter().filter_map(|id| self.tabs.get(id)?.view.clone()) {
+            later(move || v.moved());
+        }
     }
 
     pub fn resized(&mut self, minimized: bool) {
@@ -589,9 +679,7 @@ impl App {
     }
     pub fn moved(&mut self) {
         self.place_popups();
-        if let Some(v) = self.tabs.current().and_then(|t| t.view.clone()) {
-            later(move || v.moved());
-        }
+        self.tell_moved();
     }
     pub fn rescaled(&mut self) {
         self.scale = win::dpi(self.main) as f32 / 96.0;
@@ -622,7 +710,7 @@ impl App {
         self.theme = if self.theme_mix.done() { self.themes.1 } else { self.themes.0.mix(&self.themes.1, self.theme_mix.x) };
         win::delete_object(self.brush.into());
         self.brush = win::solid_brush(self.theme.field.0);
-        for h in [self.edit, self.finder_edit, self.stage.hwnd] {
+        for h in [self.edit, self.finder_edit, self.stages[0].hwnd, self.stages[1].hwnd] {
             if !h.is_invalid() {
                 win::invalidate(h, None);
             }
@@ -655,10 +743,18 @@ impl App {
     }
 
     /// The strip and the sidebar in pixels, as far as they're out.
-    fn frame_px(&self) -> [RECT; 2] {
+    fn frame_px(&self) -> [RECT; 3] {
         let (c, (x, y)) = (win::client(self.main), self.origin());
         let p = |v: f32| (v * self.scale).round() as i32;
-        [RECT { left: p(x), top: 0, right: c.right, bottom: p(y) }, RECT { left: 0, top: 0, right: p(x), bottom: c.bottom }]
+        [RECT { left: p(x), top: 0, right: c.right, bottom: p(y) }, RECT { left: 0, top: 0, right: p(x), bottom: c.bottom }, self.buttons_px()]
+    }
+    /// The window's buttons in pixels. Nothing in fullscreen.
+    fn buttons_px(&self) -> RECT {
+        if self.fullscreen {
+            return RECT::default();
+        }
+        let r = chrome::buttons_rect(self.size().0).px(self.scale);
+        RECT { right: win::client(self.main).right, ..r }
     }
 
     /// Repaints the frame and any open popup.
@@ -672,14 +768,14 @@ impl App {
         }
     }
     fn repaint(&self) {
-        for r in self.frame_px() {
+        for r in self.frame_px().into_iter().chain([self.divider_px(), self.strip_px()]) {
             if r.right > r.left && r.bottom > r.top {
                 win::invalidate(self.main, Some(r));
             }
         }
     }
     fn pops(&self) -> impl Iterator<Item = &Pop> {
-        [&self.panel, &self.finder, &self.card, &self.debug, &self.peek].into_iter().flatten()
+        [&self.panel, &self.finder, &self.card, &self.debug, &self.peek, &self.exts, &self.ask, &self.line].into_iter().flatten()
     }
 
     // ---- movement ----
@@ -730,6 +826,10 @@ impl App {
             }
             paint = true;
         }
+        if self.step_split(dt) {
+            win::invalidate(self.main, Some(self.divider_px()));
+            busy = true;
+        }
         if let Some(d) = self.drag.as_ref().filter(|_| self.press.as_ref().is_some_and(|p| p.dragging)) {
             let shape = self.shape();
             let pull = chrome::drag_pull(self, shape, d);
@@ -741,7 +841,7 @@ impl App {
             }
         }
         paint |= self.scroll.step(dt);
-        paint |= self.fx_strip.step(dt) | self.fx_side.step(dt);
+        paint |= self.fx_strip.step(dt) | self.fx_side.step(dt) | self.fx_buttons.step(dt) | self.fx_gap.step(dt);
         if self.closing.iter().any(|c| c.since.elapsed() > Duration::from_millis(700)) {
             self.closing.retain(|c| c.since.elapsed() <= Duration::from_millis(700));
             paint = true;
@@ -771,8 +871,8 @@ impl App {
         if self.spun >= 0.025 {
             self.spun = 0.0;
             *paint = true;
-            if self.stage.visible && self.stage.spinner {
-                win::invalidate(self.stage.hwnd, Some(self.stage.island(self.scale)));
+            for s in self.stages.iter().filter(|s| s.visible && s.spinner) {
+                win::invalidate(s.hwnd, Some(s.island(self.scale)));
             }
             if let Some(p) = [&self.finder, &self.peek].into_iter().flatten().next() {
                 p.dirty.set(true);
@@ -782,29 +882,36 @@ impl App {
     }
 
     fn step_stage(&mut self, dt: f32) -> bool {
-        if !self.stage.visible {
-            return false;
+        let mut busy = false;
+        for i in 0..2 {
+            let s = &mut self.stages[i];
+            if !s.visible {
+                continue;
+            }
+            if s.fx.step(dt) {
+                win::invalidate(s.hwnd, Some(s.island(self.scale)));
+                busy = true;
+            }
+            if !s.show.step(dt) {
+                continue;
+            }
+            busy = true;
+            let (h, a) = (s.hwnd, (s.show.x * 255.0).round() as u8);
+            if s.show.x == 0.0 {
+                self.hide_stage(i);
+                if i == self.pane(self.tabs.active) {
+                    self.focus_page();
+                }
+            } else {
+                later(move || win::set_alpha(h, a));
+            }
         }
-        let fx = self.stage.fx.step(dt);
-        if fx {
-            win::invalidate(self.stage.hwnd, Some(self.stage.island(self.scale)));
-        }
-        if !self.stage.show.step(dt) {
-            return fx;
-        }
-        let (h, a) = (self.stage.hwnd, (self.stage.show.x * 255.0).round() as u8);
-        if self.stage.show.x == 0.0 {
-            self.hide_stage();
-            self.focus_page();
-        } else {
-            later(move || win::set_alpha(h, a));
-        }
-        true
+        busy
     }
 
     fn step_pops(&mut self, dt: f32, frame_moved: bool) -> bool {
         let mut busy = false;
-        for i in 0..5 {
+        for i in Kind::ALL {
             let Some(mut p) = self.pop_slot(i).take() else { continue };
             let moved = p.show.step(dt);
             let changed = p.scroll.step(dt) | p.fx.step(dt) | (frame_moved && p.kind == Kind::Peek) | p.dirty.replace(false);
@@ -843,7 +950,7 @@ impl App {
     /// The popups as pictures with their transparency, which a screenshot from outside loses.
     pub fn layers(&mut self) -> Vec<(serde_json::Value, Vec<u8>)> {
         let mut out = Vec::new();
-        for i in 0..5 {
+        for i in Kind::ALL {
             let Some(p) = self.pop_slot(i).take() else { continue };
             self.leaving.push(p);
         }
@@ -856,13 +963,7 @@ impl App {
             }
         }
         for p in all {
-            let i = match p.kind {
-                Kind::Panel => 0,
-                Kind::Finder => 1,
-                Kind::Card => 2,
-                Kind::Debug => 3,
-                Kind::Peek => 4,
-            };
+            let i = p.kind;
             if p.show.to > 0.0 && self.pop_slot(i).is_none() {
                 *self.pop_slot(i) = Some(p);
             } else {
@@ -871,13 +972,16 @@ impl App {
         }
         out
     }
-    fn pop_slot(&mut self, i: usize) -> &mut Option<Pop> {
-        match i {
-            0 => &mut self.panel,
-            1 => &mut self.finder,
-            2 => &mut self.card,
-            3 => &mut self.debug,
-            _ => &mut self.peek,
+    fn pop_slot(&mut self, k: Kind) -> &mut Option<Pop> {
+        match k {
+            Kind::Panel => &mut self.panel,
+            Kind::Finder => &mut self.finder,
+            Kind::Card => &mut self.card,
+            Kind::Debug => &mut self.debug,
+            Kind::Peek => &mut self.peek,
+            Kind::Exts => &mut self.exts,
+            Kind::Ask => &mut self.ask,
+            Kind::Line => &mut self.line,
         }
     }
 
@@ -904,6 +1008,13 @@ impl App {
                     popups::draw_card(self, c, t);
                 }
             }
+            Kind::Exts => popups::draw_exts(self, c),
+            Kind::Ask => {
+                if let Some(a) = &self.asked {
+                    popups::draw_ask(self, c, &a.0);
+                }
+            }
+            Kind::Line => popups::draw_line(c),
             Kind::Peek => {
                 c.peek = true;
                 // Rounded on the left like the window it sits in.
@@ -944,23 +1055,23 @@ impl App {
     }
 
     /// Opens a popup, or turns one round that's just leaving.
-    fn pop(&mut self, kind: Kind) -> Pop {
+    pub fn pop(&mut self, kind: Kind) -> Pop {
         let mut p = match self.leaving.iter().position(|p| p.kind == kind) {
             Some(i) => self.leaving.remove(i),
             None => Pop::new(kind, self.main),
         };
-        win::click_through(p.hwnd, kind == Kind::Card);
+        win::click_through(p.hwnd, matches!(kind, Kind::Card | Kind::Line));
         p.show.go(1.0);
         p.dirty.set(true);
         self.kick();
         p
     }
     /// Lets a popup slide or fade away. It ignores the mouse from now on.
-    fn send_off(&mut self, mut p: Pop) {
+    pub fn send_off(&mut self, mut p: Pop) {
         win::click_through(p.hwnd, true);
         p.show.go(0.0);
         self.leaving.push(p);
-        self.hover = self.hover.filter(|h| h.0 == self.main || h.0 == self.stage.hwnd);
+        self.hover = self.hover.filter(|h| h.0 == self.main || h.0 == self.stages[0].hwnd || h.0 == self.stages[1].hwnd);
         self.kick();
     }
     pub fn panel_slides(&self) -> bool {
@@ -970,7 +1081,9 @@ impl App {
     pub fn place_popups(&mut self) {
         let g = self.page_now();
         let panel = if self.panel_slides() {
-            Rect::new(g.right() - panels::WIDTH, g.y, panels::WIDTH, g.h)
+            // Below the window's buttons, so those stay in reach.
+            let y = g.y.max(chrome::buttons_rect(0.0).h);
+            Rect::new(g.right() - panels::WIDTH, y, panels::WIDTH, g.bottom() - y)
         } else {
             // Too narrow to slide in: a centred card.
             let w = panels::WIDTH.min(g.w - 16.0);
@@ -980,7 +1093,12 @@ impl App {
         let finder = Rect::new(g.x + (g.w - w) / 2.0, g.y + 48.0, w, popups::finder_height(popups::FINDER_MAX));
         let debug = Rect::new(g.x + 8.0, g.y + 8.0, popups::DEBUG_W.min(g.w - 16.0), popups::debug_height(self));
         let peek = Rect::new(0.0, 0.0, self.side_width() + 1.0, self.size().1);
-        for (i, r) in [(0, panel), (1, finder), (3, debug), (4, peek)] {
+        // Below the window's buttons, in the corner.
+        let ask = Rect::new(g.right() - popups::ASK_W - 12.0, g.y.max(chrome::buttons_rect(0.0).h) + 12.0, popups::ASK_W, self.asked.as_ref().map_or(0.0, |a| popups::ask_height(self, &a.0)));
+        let ask = Rect { x: ask.x.max(4.0), ..ask };
+        let line = Rect::new(g.x, chrome::GRIP - 3.0, g.w, 3.0);
+        let exts = self.exts_rect();
+        for (i, r) in [(Kind::Panel, panel), (Kind::Finder, finder), (Kind::Debug, debug), (Kind::Peek, peek), (Kind::Exts, exts), (Kind::Ask, ask), (Kind::Line, line)] {
             let Some(mut p) = self.pop_slot(i).take() else { continue };
             if (p.rect.w, p.rect.h) != (r.w, r.h) {
                 p.fx.snap.set(true);
@@ -1006,6 +1124,7 @@ impl App {
         let edit = self.edit;
         let up = self.peek.as_ref().filter(|p| p.show.done());
         let here = match &self.peek {
+            _ if self.home => self.is_still() && self.split_still(),
             Some(_) => up.is_some(),
             None => self.is_still() && !(self.settings.layout == Layout::Side && self.settings.sidebar() != Sidebar::Full),
         };
@@ -1018,23 +1137,30 @@ impl App {
             win::set_timer(self.main, T_EDIT, 50);
         }
         let alpha = if here && ready { 255 } else { 0 };
-        let parent = self.peek.as_ref().map_or(self.main, |p| p.hwnd);
-        let s = self.shape();
-        let t = chrome::field_layout(self, chrome::field_rect(s.face, s.w)).text;
-        let r = Rect::new(t.x - 1.0, t.y + (t.h - 18.0) / 2.0, t.w, 18.0).px(self.scale);
+        let parent = self.peek.as_ref().filter(|_| !self.home).map_or(self.main, |p| p.hwnd);
+        let r = if self.home {
+            let p = self.tab_px(self.tabs.active);
+            let (w, h) = ((p.right - p.left) as f32 / self.scale, (p.bottom - p.top) as f32 / self.scale);
+            let t = stage::home_text(stage::home_field(w, h)).px(self.scale);
+            RECT { left: t.left + p.left, top: t.top + p.top, right: t.right + p.left, bottom: t.bottom + p.top }
+        } else {
+            let s = self.shape();
+            let t = chrome::field_layout(self, chrome::field_rect(self, s.face, s.w)).text;
+            Rect::new(t.x - 1.0, t.y + (t.h - 18.0) / 2.0, t.w, 18.0).px(self.scale)
+        };
         let focus = on && !self.quiet() && !self.has_panel() && win::is_active(self.main);
         later(move || {
             if on {
                 win::set_parent(edit, parent);
                 win::set_alpha(edit, alpha);
                 win::set_pos(edit, Some(HWND_TOP), r, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                if focus {
-                    win::focus(edit);
-                }
             } else {
                 win::show(edit, SW_HIDE);
             }
         });
+        if focus {
+            when_ready(move || win::focus(edit));
+        }
     }
 
     // ---- painting ----
@@ -1048,7 +1174,7 @@ impl App {
         if h == self.main {
             let t = Instant::now();
             let back = Some(self.backdrop());
-            let ([top, side], (x, y), (w, hh)) = (self.frame_px(), self.origin(), self.size());
+            let ([top, side, buttons], (x, y), (w, hh)) = (self.frame_px(), self.origin(), self.size());
             let mut nodes = Vec::new();
             win::paint(h, |dc| {
                 // On its way in or out a frame shows its inner part first, like a drawer.
@@ -1067,19 +1193,45 @@ impl App {
                         chrome::draw(self, c, s);
                     }));
                 }
+                let strip = self.strip_px();
+                if strip.right > strip.left {
+                    self.gfx.draw(5, dc, h, strip, back, &self.fx_gap, |_| (), |c| c.fill(Rect::new(0.0, c.h - c.px, c.w, c.px), th.edge()));
+                }
+                if buttons.right > buttons.left {
+                    // Over the page there's always a solid ground, or its colours would show through.
+                    let edge = (1.0 - y / chrome::TOP).clamp(0.0, 1.0);
+                    let mut own = self.gfx.draw(3, dc, h, buttons, back, &self.fx_buttons, |_| (), |c| chrome::window_buttons(self, c, edge));
+                    own.iter_mut().for_each(|n| n.rect.x += buttons.left as f32 / self.scale);
+                    nodes.extend(own);
+                }
+                let gap = self.divider_px();
+                if gap.right > gap.left {
+                    let hot = matches!(self.hover, Some((_, Act::Divider))) || self.press.as_ref().is_some_and(|p| p.act == Act::Divider);
+                    self.gfx.draw(4, dc, h, gap, back, &self.fx_gap, |_| (), |c| {
+                        let on = c.fx.on(Key::Hover, id(Act::Divider), hot);
+                        c.fill(Rect::new(0.0, 0.0, c.w, c.h), th.edge().mix(th.accent, on));
+                        let (x, y) = (c.w / 2.0, c.h / 2.0);
+                        c.round(Rect::new(x - 1.0, y - 14.0, 2.0, 28.0), 1.0, th.dim.mix(th.panel, on));
+                    });
+                }
             });
             self.nodes = nodes;
             self.log_paint(t);
-            if self.fx_strip.busy() || self.fx_side.busy() {
+            if self.fx_strip.busy() || self.fx_side.busy() || self.fx_buttons.busy() || self.fx_gap.busy() {
                 self.kick();
             }
-        } else if h == self.stage.hwnd {
+        } else if let Some(i) = self.stages.iter().position(|s| s.hwnd == h) {
             let hover = self.hover.filter(|x| x.0 == h).map(|x| x.1);
-            self.stage.paint(&self.gfx, &th, self.spin, hover);
-            if self.stage.fx.busy() {
+            let editing = self.editing && self.home && i == self.pane(self.tabs.active);
+            let draft = self.shown().get(i).and_then(|id| self.tabs.get(*id)).map(|t| t.draft.clone());
+            let s = &mut self.stages[i];
+            (s.typed, s.editing) = if editing { (self.typed.clone(), true) } else { (draft.unwrap_or_default(), false) };
+            s.paint(&self.gfx, &th, self.spin, hover);
+            let (busy, picture) = (s.fx.busy(), s.image.is_some());
+            if busy {
                 self.kick();
             }
-            if self.stage.image.is_some() {
+            if picture {
                 if let Some(t) = self.switched.take() {
                     self.switch_ms = t.elapsed().as_secs_f64() * 1000.0;
                     app_info::log(&format!("snapshot on screen after {:.1} ms", self.switch_ms));
@@ -1099,8 +1251,8 @@ impl App {
         if h == self.main {
             return &self.nodes;
         }
-        if h == self.stage.hwnd {
-            return &self.stage.nodes;
+        if let Some(s) = self.stages.iter().find(|s| s.hwnd == h) {
+            return &s.nodes;
         }
         self.pops().find(|p| p.hwnd == h).map_or(&[], |p| &p.nodes)
     }
@@ -1118,19 +1270,20 @@ impl App {
         host.is_some_and(|h| block::rules(|r| r.page(&h).allowed))
     }
     pub fn has_panel(&self) -> bool {
-        self.panel.is_some() || self.finder.is_some()
+        self.panel.is_some() || self.finder.is_some() || self.exts.is_some()
     }
     pub fn is_card(&self, h: HWND) -> bool {
-        self.card.as_ref().is_some_and(|p| p.hwnd == h)
+        [&self.card, &self.line].into_iter().flatten().any(|p| p.hwnd == h)
     }
     pub fn takes_focus(&self, h: HWND) -> bool {
-        [&self.panel, &self.finder].into_iter().flatten().any(|p| p.hwnd == h)
+        [&self.panel, &self.finder, &self.exts].into_iter().flatten().any(|p| p.hwnd == h)
     }
     pub fn decode_icon(&self, png: &[u8]) -> Option<Rc<Icon>> {
         crate::ui::wic::icon(&self.gfx.wic, png, 32).ok().map(|p| Rc::new(Icon::new(p)))
     }
-    fn quiet(&self) -> bool {
-        app_info::options().automation
+    /// A test run never takes the focus, unless it has a desktop of its own to do it on.
+    pub fn quiet(&self) -> bool {
+        app_info::options().automation && !self.loud
     }
 
     // ---- focus ----
@@ -1146,10 +1299,10 @@ impl App {
     pub fn focus_page(&mut self) {
         let edit = self.edit;
         if self.editing {
-            later(move || win::focus(edit));
-        } else if let (false, false, Some(v)) = (self.has_panel(), self.stage.visible, self.tabs.current().and_then(|t| t.view.clone())) {
+            when_ready(move || win::focus(edit));
+        } else if let (false, false, Some(v)) = (self.has_panel(), self.stage().visible, self.tabs.current().and_then(|t| t.view.clone())) {
             if !self.quiet() {
-                later(move || v.focus());
+                when_ready(move || v.focus());
             }
         }
     }
@@ -1161,6 +1314,8 @@ impl App {
             self.close_panel();
         } else if was(&self.finder) {
             self.close_finder();
+        } else if was(&self.exts) {
+            self.close_exts();
         }
     }
 
@@ -1170,6 +1325,12 @@ impl App {
         self.hide_card();
         self.close_finder();
         self.section = s;
+        self.logins.clear();
+        match s {
+            Section::Passwords => self.read_logins(),
+            Section::Downloads => self.download_news = false,
+            _ => {}
+        }
         self.panel_focus = None;
         if let Some(p) = &mut self.panel {
             p.scroll.snap(0.0);
@@ -1183,28 +1344,31 @@ impl App {
         self.show_pop(h, !quiet, None);
     }
     /// Draws a new popup before its window shows, so its first frame is already right.
-    fn show_pop(&mut self, h: HWND, active: bool, focus: Option<HWND>) {
+    pub fn show_pop(&mut self, h: HWND, active: bool, focus: Option<HWND>) {
         self.step_pops(0.0, false);
-        later(move || {
-            win::show(h, if active { SW_SHOW } else { SW_SHOWNOACTIVATE });
-            if let Some(e) = focus {
-                win::focus(e);
-            }
-        });
+        later(move || win::show(h, SW_SHOWNOACTIVATE));
+        if active {
+            // It shows at once; the keyboard follows as soon as the page lets go of it.
+            when_ready(move || {
+                if with_app(|a| a.takes_focus(h)).unwrap_or(false) {
+                    win::focus(focus.unwrap_or(h));
+                }
+            });
+        }
     }
     pub fn close_panel(&mut self) {
         if let Some(p) = self.panel.take() {
             self.panel_focus = None;
+            self.logins.clear();
+            self.login_shown = None;
             self.send_off(p);
             self.refocus();
         }
     }
-    fn refocus(&self) {
+    pub fn refocus(&self) {
         let main = self.main;
         if !self.quiet() && !win::is_minimized(main) {
-            later(move || {
-                win::focus(main);
-            });
+            when_ready(move || win::focus(main));
         }
     }
 
@@ -1288,15 +1452,18 @@ impl App {
         self.hot_tabs = false;
         self.pointer = None;
         let (edit, main) = (self.edit, self.main);
+        let inside = self.editing && !self.home;
         // The EDIT must move out before its parent goes.
-        later(move || {
-            win::show(edit, SW_HIDE);
-            win::set_parent(edit, main);
-        });
+        if inside {
+            later(move || {
+                win::show(edit, SW_HIDE);
+                win::set_parent(edit, main);
+            });
+        }
         p.fades = !slide;
         p.dirty.set(false);
         self.send_off(p);
-        if self.editing && slide {
+        if inside && slide {
             self.editing = false;
             self.refocus();
         }
@@ -1318,7 +1485,7 @@ impl App {
         let (x, y, h) = (p.x as f32 / self.scale, p.y as f32 / self.scale, self.size().1);
         let near = match self.settings.sidebar() {
             Sidebar::Hidden => (-10.0..=EDGE + 2.0).contains(&x),
-            _ => (0.0..chrome::FOLDED).contains(&x) && y > 92.0,
+            _ => (0.0..chrome::FOLDED).contains(&x) && y > 40.0,
         };
         if near && (0.0..h).contains(&y) && win::pointer_is_ours(self.main) {
             self.open_peek();
@@ -1327,7 +1494,7 @@ impl App {
     /// Sends the peeking sidebar back once the pointer has been away for a moment.
     fn watch_peek(&mut self) {
         let Some(p) = &self.peek else { return win::kill_timer(self.main, T_WATCH) };
-        let busy = self.editing || self.press.is_some() || self.menu_open || (self.quiet() && !win::test_cursor());
+        let busy = (self.editing && !self.home) || self.press.is_some() || self.menu_open || (self.quiet() && !win::test_cursor());
         let (c, r) = (win::cursor(), p.rect.px(self.scale));
         let c = win::to_client(self.main, c.x, c.y);
         // A little room past the edge, so a shaky hand doesn't send it away.
@@ -1402,7 +1569,8 @@ impl App {
                     thumb: thumb.and_then(|j| crate::ui::wic::picture(&self.gfx.wic, &j).ok()),
                 }
             }
-            Act::Back | Act::Forward | Act::Reload | Act::Shield | Act::Lite | Act::Memory | Act::NewTab | Act::CloseTab(_) => {
+            Act::Back | Act::Forward | Act::Reload | Act::Shield | Act::Lite | Act::Key | Act::Memory | Act::NewTab | Act::CloseTab(_)
+            | Act::ToggleSidebar | Act::ExtMenu | Act::Split | Act::Downloads | Act::Upgrade => {
                 CardText { title: String::new(), detail: node.name.clone(), thumb: None }
             }
             _ => return,
@@ -1416,7 +1584,9 @@ impl App {
         let (w, wh) = self.size();
         let side = self.settings.layout == Layout::Side && matches!(act, Act::Tab(_));
         let edge = if self.peek.is_some() { self.side_width() + 1.0 } else { self.page.x };
-        let (x, y) = if side { (edge + 6.0, node.rect.y) } else { (node.rect.x, node.rect.bottom() + 6.0) };
+        // At the window's lower edge it goes above instead.
+        let below = node.rect.bottom() + 6.0;
+        let (x, y) = if side { (edge + 6.0, node.rect.y) } else { (node.rect.x, if below + height > wh - 8.0 { node.rect.y - height - 6.0 } else { below }) };
         let r = Rect::new(x.min(w - popups::CARD_W - 8.0).max(4.0), y.min(wh - height - 8.0).max(4.0), popups::CARD_W, height);
         if let Some(p) = &mut self.card {
             p.rect = r;
@@ -1489,12 +1659,18 @@ impl App {
             }
             Action::History => self.toggle_panel(Section::History),
             Action::Downloads => self.toggle_panel(Section::Downloads),
+            Action::Split => self.toggle_split(),
             Action::Settings => self.toggle_panel(Section::Settings),
             Action::Escape => {
                 if self.finder.is_some() {
                     self.close_finder();
+                } else if self.exts.is_some() {
+                    self.close_exts();
                 } else if self.panel.is_some() {
                     self.close_panel();
+                } else if self.editing && self.home {
+                    let e = self.edit;
+                    later(move || win::set_text(e, ""));
                 } else if self.editing {
                     self.end_edit();
                     self.close_peek();
@@ -1523,6 +1699,9 @@ impl App {
         self.scroll.snap(0.0);
         self.layout();
         self.show_active_tab();
+        if self.tabs.current().is_some_and(Tab::blank) {
+            self.start_edit();
+        }
     }
 
     /// Scrolls the tab list so the active tab can be seen.
@@ -1549,7 +1728,40 @@ impl App {
             Act::Back => return self.go(true),
             Act::Forward => return self.go(false),
             Act::Reload => return if self.busy() { self.stop() } else { self.reload() },
-            Act::Field => return self.start_edit(),
+            Act::Field => return self.start_edit_in(false),
+            Act::Home => return self.start_edit(),
+            Act::Split => return self.toggle_split(),
+            // The click that lands on its button has just closed it by taking the focus away.
+            Act::ExtMenu if self.exts_left.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) => return,
+            Act::ExtMenu => return self.toggle_exts(),
+            Act::Downloads => return self.toggle_panel(Section::Downloads),
+            Act::Upgrade => return self.upgrade(),
+            Act::Key => return self.key_menu(win::cursor()),
+            Act::AskAdd | Act::AskSave | Act::AskNever | Act::AskClose => return self.ask_answered(act),
+            Act::LoginShow(_) | Act::LoginCopy(_) | Act::LoginRemove(_) => return self.login_act(act),
+            Act::ExtOpen(i) | Act::ExtOptions(i) => {
+                let Some(e) = self.extensions.get(i as usize) else { return };
+                let page = if matches!(act, Act::ExtOpen(_)) { e.main_page() } else { e.options_page() };
+                self.close_exts();
+                return page.into_iter().for_each(|u| self.new_tab(Some(&u), Some(id), true));
+            }
+            Act::ExtStore => {
+                self.close_exts();
+                self.close_panel();
+                return self.new_tab(Some(ext::STORE), None, true);
+            }
+            Act::ExtFile => {
+                self.close_exts();
+                return later(move || {
+                    let f = super::pick_package(main);
+                    with_app(|a| f.into_iter().for_each(|f| a.add_extension(ext::Source::File(f.into()))));
+                });
+            }
+            Act::KeepSite => return self.current_site().into_iter().for_each(|h| self.keep_site(&h, true)),
+            Act::UnkeepSite(i) => {
+                let site = block::rules(|r| r.sites.kept()).into_iter().nth(i as usize);
+                return site.into_iter().for_each(|h| self.keep_site(&h, false));
+            }
             Act::Shield => return self.toggle_allow(),
             Act::Lite => return self.toggle_lite(id),
             Act::Memory => return self.toggle_debug(),
@@ -1560,8 +1772,8 @@ impl App {
             }
             Act::CloseWindow => return win::post(main, WM_CLOSE, 0, 0),
             Act::Revive => return self.revive_clicked(),
-            Act::Edge | Act::Text(_) => return,
-            Act::Section(s) => return self.open_panel(s),
+            Act::Edge | Act::Divider | Act::Text(_) => return,
+            Act::Section(s) => return self.open_section(s),
             Act::Visit(i) => {
                 if let Some(v) = self.history.visits.get(i as usize) {
                     let u = v.url.clone();
@@ -1615,6 +1827,20 @@ impl App {
                 // Off also forgets what was saved so far.
                 self.save_session();
             }
+            Act::AutoUpdate(on) => {
+                self.settings.auto_update = on;
+                self.look_for_update();
+            }
+            Act::SavePasswords(on) => self.settings.save_passwords = on,
+            Act::StaySigned(on) => {
+                self.settings.stay_signed = on;
+                if on {
+                    self.save_signins();
+                } else {
+                    crate::storage::signins::forget();
+                    self.tabs.ids().into_iter().for_each(|i| _ = std::fs::remove_file(cache::session_storage(i)));
+                }
+            }
             Act::Update => return self.update_clicked(),
             Act::Search(i) => {
                 if let Some((_, u)) = SEARCH.get(i as usize) {
@@ -1645,34 +1871,53 @@ impl App {
         if save {
             self.settings.save();
         }
-        if h == self.stage.hwnd {
-            win::invalidate(h, None);
-        }
         self.redraw();
     }
 
     // ---- menus ----
 
     /// Shows a menu once the app is free again; the choice comes back as an event.
-    fn open_menu(&mut self, id: u64, at: POINT, list: Vec<MenuItem>) {
+    pub fn open_menu(&mut self, id: u64, at: POINT, list: Vec<MenuItem>) {
         self.hide_card();
         self.menu_open = true;
         let main = self.main;
-        later(move || post(Event::Menu(id, win::menu(main, at, &list))));
+        later(move || post(Event::Menu(id, super::menu_open(main, at, &list))));
     }
 
     pub fn tab_menu(&mut self, id: u64, at: POINT) {
         let Some(t) = self.tabs.get(id) else { return };
         let item = |i, text: &str, checked, enabled| MenuItem { id: i, text: text.into(), checked, enabled };
-        let list = vec![
+        let mut list = vec![
             item(1, "Keep alive", t.keep_alive, true),
             item(2, "Unload now", false, t.state.has_controller()),
             item(3, "Lite mode", t.lite, !t.blank()),
             item(4, "Pin", t.pinned, true),
-            item(0, "", false, true),
-            item(5, "Close", false, true),
         ];
+        if let Some(h) = block::matcher::host(t.url()) {
+            list.insert(1, item(6, &format!("Never unload {}", block::matcher::registrable(&h)), t.site_kept(), true));
+        }
+        let pair = self.split.as_ref().is_some_and(|s| s.has(id));
+        list.push(item(0, "", false, true));
+        if pair {
+            list.push(item(8, "Back to one page", false, true));
+        } else if id != self.tabs.active {
+            list.push(item(7, "Open beside this page", false, true));
+        }
+        list.push(item(5, "Close", false, true));
         self.open_menu(id, at, list);
+    }
+
+    /// A right click on "+": several tabs at once.
+    pub fn new_tab_menu(&mut self, at: POINT) {
+        let item = |i, text: &str, enabled| MenuItem { id: i, text: text.into(), checked: false, enabled };
+        let pasted = win::clipboard(self.main).and_then(|t| super::input::many(&t));
+        let mut list = vec![item(10, "New tab\tCtrl+T", true), item(31, "5 new tabs", true), item(32, "10 new tabs", true)];
+        if let Some(l) = pasted {
+            list.push(item(33, &format!("Open the {} copied addresses", l.len()), true));
+        }
+        list.push(item(0, "", true));
+        list.push(item(11, "Reopen closed tab\tCtrl+Shift+T", !self.tabs.closed.is_empty()));
+        self.open_menu(0, at, list);
     }
 
     pub fn window_menu(&mut self, at: POINT) {
@@ -1681,10 +1926,12 @@ impl App {
             item(10, "New tab\tCtrl+T", true),
             item(11, "Reopen closed tab\tCtrl+Shift+T", !self.tabs.closed.is_empty()),
             item(12, if self.settings.layout == Layout::Top { "Tabs down the side\tCtrl+Shift+S" } else { "Tabs across the top\tCtrl+Shift+S" }, true),
+            item(20, if self.split_shown().is_some() { "Back to one page\tCtrl+Shift+E" } else { "Split screen\tCtrl+Shift+E" }, true),
             item(0, "", true),
             item(13, "History\tCtrl+H", true),
             item(14, "Downloads\tCtrl+J", true),
             item(15, "Extensions", true),
+            item(19, "Passwords", true),
             item(16, "Settings\tCtrl+,", true),
             item(18, if matches!(self.update, Update::Ready(_)) { "Restart to update" } else { "Check for updates" }, !self.update.busy()),
         ];
@@ -1706,6 +1953,24 @@ impl App {
                 self.redraw();
             }
             5 => self.close_tab(id),
+            6 => {
+                let (host, on) = self.tabs.get(id).map_or((None, false), |t| (block::matcher::host(t.url()), t.site_kept()));
+                host.into_iter().for_each(|h| self.keep_site(&h, !on));
+            }
+            7 => self.split_with(id),
+            8 => {
+                let keep = self.split.as_ref().map_or(id, |s| if self.is_shown(id) { self.tabs.active } else { s.left });
+                self.end_split(keep);
+            }
+            19 => self.open_panel(Section::Passwords),
+            20 => self.toggle_split(),
+            31 => self.new_tabs(5),
+            32 => self.new_tabs(10),
+            33 => {
+                let list = win::clipboard(self.main).and_then(|t| super::input::many(&t)).unwrap_or_default();
+                self.open_many(&list, false);
+            }
+            i if i >= super::extras::ACCOUNTS => self.fill_account(id, i - super::extras::ACCOUNTS),
             10 => self.action(Action::NewTab),
             11 => self.action(Action::ReopenTab),
             12 => self.action(Action::ToggleLayout),
@@ -1723,40 +1988,6 @@ impl App {
         }
     }
 
-    // ---- extensions ----
-
-    fn find_extensions(&mut self) {
-        let Ok(dir) = std::fs::read_dir(app_info::extensions_dir()) else { return };
-        for e in dir.flatten() {
-            let Ok(text) = std::fs::read_to_string(e.path().join("manifest.json")) else { continue };
-            let folder = e.file_name().to_string_lossy().into_owned();
-            let manifest: BTreeMap<String, serde_json::Value> =
-                serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
-            let name = manifest.get("name").and_then(|n| n.as_str()).filter(|n| !n.starts_with("__MSG_"));
-            let state = self.settings.extensions.get(&folder).copied().unwrap_or(ExtState::On);
-            if state != ExtState::Removed {
-                self.extensions.push(Extension { name: name.unwrap_or(&folder).into(), folder, state, id: None, error: None });
-            }
-        }
-    }
-
-    fn change_extension(&mut self, i: usize, remove: bool) {
-        let Some(e) = self.extensions.get_mut(i) else { return };
-        e.state = match (remove, e.state) {
-            (true, _) => ExtState::Removed,
-            (_, ExtState::On) => ExtState::Off,
-            _ => ExtState::On,
-        };
-        self.settings.extensions.insert(e.folder.clone(), e.state);
-        let (id, on) = (e.id.clone(), e.state == ExtState::On);
-        if let (Some(id), Some(v)) = (id, self.tabs.list.iter().find_map(|t| t.view.clone())) {
-            later(move || v.change_extension(&id, (!remove).then_some(on)));
-        }
-        if remove {
-            self.extensions.remove(i);
-        }
-    }
-
     // ---- time ----
 
     pub fn timer(&mut self, id: usize) {
@@ -1764,7 +1995,7 @@ impl App {
             T_SECOND => self.second(),
             T_REVIVE => {
                 win::kill_timer(self.main, T_REVIVE);
-                self.create_view_for_active();
+                self.create_views();
             }
             T_SCROLL => {
                 win::kill_timer(self.main, T_SCROLL);
@@ -1788,6 +2019,13 @@ impl App {
                 self.place_edit();
             }
             T_EXIT => self.finish_exit(),
+            T_READY => {
+                win::kill_timer(self.main, T_READY);
+                // Everything is saved by then; don't stay behind for a process that hangs.
+                if super::try_again() > Duration::from_secs(3) && self.exiting {
+                    win::quit();
+                }
+            }
             _ => {}
         }
     }
@@ -1800,6 +2038,7 @@ impl App {
         self.check_paused();
         self.check_captures();
         self.check_slow_revive();
+        self.tidy_extras();
         let active = self.tabs.active;
         if let Some(t) = self.tabs.get_mut(active).filter(|t| t.icon.is_none() && !t.busy && !t.blank() && t.icon_asks < 3) {
             if let Some(v) = t.view.clone() {
@@ -1814,12 +2053,29 @@ impl App {
         // Gently soon after an unload, thoroughly once nothing was unloaded for a while.
         if self.purge_at.is_some_and(|s| self.seconds >= s) && !self.busy() {
             let deep = self.purge_deep;
+            // Workers first, so what they held is dropped too.
+            if let Some(v) = self.tabs.current().filter(|t| t.state == State::Live).and_then(|t| t.view.clone()) {
+                later(move || v.stop_idle_workers());
+            }
             self.drop_caches(deep);
             self.purge_deep = !deep;
             self.purge_at = (!deep).then_some(self.seconds + 9);
         }
-        if self.seconds.is_multiple_of(10) && !self.stage.visible && self.pops().next().is_none() && self.last_frame.is_none() {
-            let area = self.frame_px().iter().map(|r| (r.right - r.left) * (r.bottom - r.top)).sum();
+        // Once all is quiet: not while a page loads, and not while something plays, where even a
+        // short wait would be heard.
+        if self.busy() || (self.rest_at.is_some() && self.tabs.list.iter().any(|t| t.audio)) {
+            self.rest_at = Some(self.seconds + 15);
+        } else if self.rest_at.is_some_and(|s| self.seconds >= s) {
+            self.rest_at = None;
+            let shared = |p: &&budget::Measured| matches!(p.info.kind, "GPU" | "Browser" | "Utility");
+            let pids: Vec<u32> = self.sample.web.iter().filter(shared).map(|p| p.info.pid).collect();
+            // On a thread of its own: it takes some milliseconds.
+            std::thread::spawn(move || pids.into_iter().for_each(budget::give_back));
+        }
+        let covered = self.stages.iter().any(|s| s.visible && !s.home);
+        if self.seconds.is_multiple_of(10) && !covered && self.pops().next().is_none() && self.last_frame.is_none() {
+            let home = self.stages.iter().filter(|s| s.visible).map(|s| s.island(self.scale)).max_by_key(|r| r.right - r.left);
+            let area = self.frame_px().iter().chain(&home).map(|r| (r.right - r.left) * (r.bottom - r.top)).sum();
             self.gfx.trim(area);
             win::trim_heaps();
         }
@@ -1842,6 +2098,7 @@ impl App {
     pub fn take_sample(&mut self, detail: bool) {
         let EnvState::Ready(env) = &self.env else {
             self.sample = Sample::take(Vec::new());
+            self.shown_mb = self.sample.total_mb();
             return self.redraw();
         };
         let env = env.clone();
@@ -1860,7 +2117,6 @@ impl App {
     }
 
     pub fn sampled(&mut self, list: Vec<crate::web::ProcessInfo>, frames: Option<Vec<(u64, u32)>>) {
-        let before = self.sample.total_mb();
         self.sample = Sample::take(list);
         self.peak_mb = self.peak_mb.max(self.sample.total_mb());
         if let Some(f) = frames {
@@ -1871,7 +2127,10 @@ impl App {
             self.check_devtools();
         }
         self.enforce_budget();
-        if self.sample.total_mb() != before || self.debug.is_some() {
+        // It wobbles by a megabyte all the time; that isn't worth painting for.
+        let now = self.sample.total_mb();
+        if now.abs_diff(self.shown_mb) >= 2 || self.shown_mb == 0 || self.debug.is_some() {
+            self.shown_mb = now;
             self.place_popups();
             self.redraw();
         }
@@ -1900,9 +2159,9 @@ impl App {
         win::set_timer(self.main, T_BUDGET, 300);
     }
 
-    /// The service worker of a closed page keeps its renderer for another 30 s. Stops them, once
-    /// per round of unloads and only if such a renderer exists: the visible page's worker stops
-    /// too and starts again when the page next needs it.
+    /// Over the budget, the service workers of closed pages can't wait for the next clean-up.
+    /// Stops all of them, once per round of unloads and only if one holds a renderer: the visible
+    /// page's worker stops too and starts again when the page next needs it.
     fn stop_leftovers(&mut self) {
         let left = self.sample.web.iter().any(|p| p.info.kind == "Renderer" && p.info.frames.is_empty());
         if !left || self.workers_since.is_none_or(|s| self.seconds <= s) {
@@ -1915,7 +2174,10 @@ impl App {
     }
 
     fn drop_caches(&mut self, hard: bool) {
-        if hard && self.seconds < self.purged_hard + 10 {
+        // The strong signal slows a page down, so not while it loads, and rarely when there's
+        // nothing new to drop: one heavy page can be over the budget all by itself.
+        let pause = if self.unloaded_at >= self.purged_hard { 10 } else { 60 };
+        if hard && (self.busy() || self.seconds < self.purged_hard + pause) {
             return;
         }
         if let Some(v) = self.tabs.current().filter(|t| t.state == State::Live).and_then(|t| t.view.clone()) {
@@ -1934,7 +2196,9 @@ impl App {
         }
         // Empty tabs aren't saved, so they don't count for the place of the visible one either.
         let kept = |t: &&Tab| t.nav.current().is_some();
+        let at = |id: u64| self.tabs.list.iter().filter(kept).position(|t| t.id == id);
         let s = Session {
+            split: self.split.as_ref().filter(|s| s.keep.is_none()).and_then(|s| Some((at(s.left)?, at(s.right)?, s.ratio))),
             resume: self.restart,
             active: self.tabs.list.iter().take_while(|t| t.id != self.tabs.active).filter(kept).count(),
             tabs: self.tabs.list.iter().filter(kept).map(Tab::save).collect(),
@@ -1943,7 +2207,7 @@ impl App {
     }
 
     /// Looks for an update, or restarts into the one that's in place.
-    fn update_clicked(&mut self) {
+    pub fn update_clicked(&mut self) {
         match self.update {
             Update::Ready(_) => {
                 self.restart = true;
@@ -1951,6 +2215,7 @@ impl App {
             }
             _ if self.update.busy() => {}
             _ => {
+                self.upgrading = false;
                 self.update = Update::Checking;
                 super::find_update();
                 self.redraw();
@@ -1977,7 +2242,13 @@ impl App {
         }
         self.end_edit();
         win::set_timer(self.main, T_EXIT, 1500);
-        if !self.capture_active_for_exit() {
+        self.save_signins();
+        self.capture_for_exit();
+        self.exit_if_done();
+    }
+    /// Everything that was asked of the pages before they go has arrived.
+    pub fn exit_if_done(&mut self) {
+        if self.exiting && !self.signing_off && self.tabs.list.iter().all(|t| t.capture.is_none()) {
             self.finish_exit();
         }
     }
@@ -1992,7 +2263,7 @@ impl App {
             cache::trim(&[]);
         }
         let main = self.main;
-        later(move || win::destroy(main));
+        when_ready(move || win::destroy(main));
     }
 
     pub fn edit_colors(&self, dc: WPARAM) -> LRESULT {

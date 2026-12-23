@@ -24,6 +24,8 @@ pub struct Session {
     /// Saved for a restart after an update: comes back even if tabs normally don't.
     pub resume: bool,
     pub active: usize,
+    /// The two tabs that share the screen and how much of it the left one has.
+    pub split: Option<(usize, usize, f32)>,
     pub tabs: Vec<SavedTab>,
 }
 
@@ -67,7 +69,7 @@ mod tests {
             pinned: true,
             keep_alive: false,
         };
-        let s = Session { resume: true, active: 1, tabs: vec![tab, SavedTab::default()] };
+        let s = Session { resume: true, split: Some((0, 1, 0.5)), active: 1, tabs: vec![tab, SavedTab::default()] };
         let file = std::env::temp_dir().join(format!("wisp-session-test-{}.json", std::process::id()));
         std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
         let mut back: Session = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();

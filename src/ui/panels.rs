@@ -11,7 +11,7 @@ use crate::update::Update;
 use crate::storage::settings::{ExtState, Layout, Sidebar, ThemeChoice, UnloadAfter, SEARCH};
 use crate::window::app::App;
 
-pub const WIDTH: f32 = 380.0;
+pub const WIDTH: f32 = 436.0;
 const PAD: f32 = 20.0;
 const HEAD: f32 = 48.0;
 
@@ -61,7 +61,7 @@ impl Flow<'_, '_> {
                 self.y += 34.0;
             }
             let r = Rect::new(x, self.y, w, 28.0);
-            let role = if matches!(act, Act::Budget(_)) { Role::Button } else { Role::Choice };
+            let role = if matches!(act, Act::Budget(_) | Act::KeepSite | Act::UnkeepSite(_)) { Role::Button } else { Role::Choice };
             self.chip(r, label, *act, role, *on);
             x += w + 6.0;
         }
@@ -135,6 +135,7 @@ pub fn draw(app: &App, c: &mut Canvas, section: Section, scroll: f32) -> f32 {
             Section::History => history(&mut f),
             Section::Downloads => downloads(&mut f),
             Section::Extensions => extensions(&mut f),
+            Section::Passwords => passwords(&mut f),
         }
         end = f.y + scroll + 16.0;
     });
@@ -145,8 +146,10 @@ pub fn draw(app: &App, c: &mut Canvas, section: Section, scroll: f32) -> f32 {
         (Section::History, "History"),
         (Section::Downloads, "Downloads"),
         (Section::Extensions, "Extensions"),
+        (Section::Passwords, "Passwords"),
     ] {
-        let w = c.g.measure(name, FIELD, 200.0).0 + 16.0;
+        // Closer together where the window is narrow.
+        let w = c.g.measure(name, FIELD, 200.0).0 + if c.w < WIDTH { 7.0 } else { 16.0 };
         let r = Rect::new(x, 10.0, w, 28.0);
         let act = Act::Section(s);
         let hot = c.fx.on(Key::Hover, id(act), app.hover.is_some_and(|h| h.1 == act) || app.panel_focus == Some(act));
@@ -173,6 +176,8 @@ fn settings(f: &mut Flow) {
     f.title("Updates");
     f.button(if matches!(f.app.update, Update::Ready(_)) { "Restart Wisp" } else { "Check for updates" }, Act::Update);
     f.note(&f.app.update.says());
+    on_off(f, "Look once a day", Act::AutoUpdate, s.auto_update);
+    f.note("Asks GitHub whether there's a newer Wisp and shows an arrow if so. Nothing about you is sent, and nothing is installed until you click it.");
 
     f.title("When Wisp starts");
     f.choices(&[
@@ -213,6 +218,21 @@ fn settings(f: &mut Flow) {
     }
     legend(f);
 
+    f.title("Never unload");
+    let kept = crate::block::rules(|r| r.sites.kept());
+    f.note(if kept.is_empty() {
+        "Sites on this list keep running in the background. Each costs what a Live tab costs."
+    } else {
+        "These sites keep running in the background. Click one to take it off the list."
+    });
+    let mut list: Vec<_> = kept.iter().enumerate().map(|(i, h)| (format!("{h}  \u{d7}"), Act::UnkeepSite(i as u16), false)).collect();
+    if let Some(h) = f.app.current_site().filter(|h| !kept.contains(h)) {
+        list.push((format!("Add {h}"), Act::KeepSite, false));
+    }
+    if !list.is_empty() {
+        f.choices(&list);
+    }
+
     f.title("RAM budget");
     let label = s.budget_mb.map_or("Off".to_string(), |b| format!("{b} MB"));
     f.choices(&[
@@ -221,6 +241,10 @@ fn settings(f: &mut Flow) {
         ("+ 50".into(), Act::Budget(50), false),
     ]);
     f.note("Over the budget, Wisp unloads paused tabs, oldest first. The tab you're looking at is never touched, so one heavy site can go over it. Click the number to switch the budget off or on.");
+
+    f.title("Stay signed in");
+    on_off(f, "Keep sign-ins", Act::StaySigned, s.stay_signed);
+    f.note("Most sites remember you by themselves. For those that forget you when a browser closes, Wisp keeps the sign-in, encrypted for your Windows account.");
 
     f.title("Search with");
     let list: Vec<_> = SEARCH.iter().enumerate().map(|(i, (n, u))| ((*n).to_string(), Act::Search(i as u8), s.search == *u)).collect();
@@ -246,6 +270,43 @@ fn settings(f: &mut Flow) {
     f.note("An Unloaded tab loads again when you click it. Scroll position and text in plain fields come back; video position and text in rich editors don't, unless the site saves them.");
     f.note("While any page is Live, the browser and GPU processes of WebView2 stay up. That's the floor.");
     f.note(&format!("{} {}, WebView2 {}", app_info::NAME, app_info::VERSION, f.app.runtime));
+}
+
+fn on_off(f: &mut Flow, name: &str, act: fn(bool) -> Act, on: bool) {
+    f.choices(&[(name.into(), act(true), on), ("Off".into(), act(false), !on)]);
+}
+
+fn passwords(f: &mut Flow) {
+    let app = f.app;
+    f.y += 10.0;
+    on_off(f, "Save and fill in", Act::SavePasswords, app.settings.save_passwords);
+    f.note("Wisp asks before it saves one. They stay on this PC, encrypted for your Windows account, and go only to the exact site they were saved on. Whoever uses this Windows account can use them.");
+    if app.logins.is_empty() {
+        return f.note("None saved yet.");
+    }
+    f.y += 4.0;
+    for (i, (site, user)) in app.logins.iter().enumerate() {
+        let th = f.th();
+        let r = Rect::new(PAD, f.y, f.width() - 196.0, 18.0);
+        if r.bottom() + 24.0 > HEAD && r.y < f.c.h {
+            let n = i as u16;
+            let shown = app.login_shown.as_ref().filter(|s| s.0 == i).map(|s| s.1.as_str());
+            f.c.text(site, r, TITLE, th.text);
+            let second = shown.unwrap_or(if user.is_empty() { "(no name)" } else { user });
+            f.c.text(second, Rect::new(PAD, f.y + 17.0, f.width() - 196.0, 17.0), Font { size: 11.0, ..TITLE }, if shown.is_some() { th.text } else { th.dim });
+            // Read out by name only, never the password.
+            f.say(r, &format!("{site}, {user}"));
+            let y = f.y + 3.0;
+            let right = f.c.w - PAD;
+            let copied = app.copied.is_some_and(|c| c.0 == i);
+            f.chip(Rect::new(right - 190.0, y, 58.0, 28.0), if copied { "Copied" } else { "Copy" }, Act::LoginCopy(n), Role::Button, copied);
+            f.chip(Rect::new(right - 126.0, y, 54.0, 28.0), if shown.is_some() { "Hide" } else { "Show" }, Act::LoginShow(n), Role::Button, shown.is_some());
+            f.chip(Rect::new(right - 66.0, y, 66.0, 28.0), "Remove", Act::LoginRemove(n), Role::Button, false);
+        }
+        f.y += 44.0;
+    }
+    f.y += 6.0;
+    f.note("A copied password leaves the clipboard after 30 seconds and stays out of Windows' clipboard history.");
 }
 
 /// One line that teaches the badges.
@@ -309,25 +370,37 @@ fn downloads(f: &mut Flow) {
 
 fn extensions(f: &mut Flow) {
     f.y += 10.0;
-    f.note("Wisp loads unpacked extensions: put each one in its own folder inside the Extensions folder and restart Wisp.");
-    f.button("Open the Extensions folder", Act::ExtensionFolder);
+    f.note("Open an extension's page in the Chrome Web Store or Edge Add-ons and Wisp offers to add it. A .crx or .zip file works too.");
+    f.choices(&[
+        ("Get extensions".into(), Act::ExtStore, false),
+        ("Add from a file".into(), Act::ExtFile, false),
+        ("Open their folder".into(), Act::ExtensionFolder, false),
+    ]);
     for (i, e) in f.app.extensions.iter().enumerate() {
         let th = f.th();
-        let state = match (&e.error, e.state) {
-            (Some(err), _) => format!("Didn't load: {err}"),
-            (None, ExtState::Off) => "Off".into(),
-            _ => "On".into(),
-        };
-        let r = Rect::new(PAD, f.y, f.width() - 130.0, 18.0);
-        f.c.text(&e.name, r, TITLE, th.text);
-        f.c.text(&state, Rect::new(PAD, f.y + 17.0, f.width() - 130.0, 17.0), Font { size: 11.0, ..TITLE }, th.dim);
-        f.say(r, &format!("{}, {state}", e.name));
-        let y = f.y + 3.0;
+        let n = i as u8;
         let on = e.state == ExtState::On;
-        f.chip(Rect::new(f.c.w - PAD - 124.0, y, 52.0, 28.0), if on { "On" } else { "Off" }, Act::ExtToggle(i as u8), Role::Choice, on);
-        f.chip(Rect::new(f.c.w - PAD - 66.0, y, 66.0, 28.0), "Remove", Act::ExtRemove(i as u8), Role::Button, false);
+        let state = e.error.as_deref().unwrap_or(e.reach);
+        let gear = e.options_page().is_some();
+        let w = f.width() - 28.0 - if gear { 196.0 } else { 120.0 };
+        let at = Rect::new(PAD, f.y + 9.0, 16.0, 16.0);
+        match &e.icon {
+            Some(p) => f.c.icon(p, at, !on, 1.0),
+            None => f.c.glyph('\u{EA86}', at, 14.0, th.dim),
+        }
+        let r = Rect::new(PAD + 26.0, f.y, w, 18.0);
+        f.c.text(&e.name, r, TITLE, th.text);
+        f.c.text(state, Rect::new(PAD + 26.0, f.y + 17.0, w, 17.0), Font { size: 11.0, ..TITLE }, th.dim);
+        f.say(r, &format!("{}, {}, {state}", e.name, if on { "on" } else { "off" }));
+        let y = f.y + 3.0;
+        let right = f.c.w - PAD;
+        if gear {
+            f.chip(Rect::new(right - 188.0, y, 68.0, 28.0), "Options", Act::ExtOptions(n), Role::Button, false);
+        }
+        super::popups::switch(f.app, f.c, Rect::new(right - 110.0, y, 34.0, 28.0), Act::ExtToggle(n), &format!("{} on", e.name), on);
+        f.chip(Rect::new(right - 66.0, y, 66.0, 28.0), "Remove", Act::ExtRemove(n), Role::Button, false);
         f.y += 44.0;
     }
     f.y += 6.0;
-    f.note("What WebView2 can't do: extensions have no toolbar icon, badge or popup here, only unpacked folders work, and changing files in a folder uninstalls that extension. Wisp's own blocker is the main ad blocker.");
+    f.note("Good to know: an extension's popup opens as a tab here, because WebView2 gives it no toolbar button or badge. Extensions that need more than that may not work. Wisp doesn't update them; add one again for its newest version.");
 }

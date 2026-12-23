@@ -46,19 +46,67 @@ impl App {
                     "reopen" => Action::ReopenTab,
                     "escape" => Action::Escape,
                     "field" => Action::FocusField,
+                    "split" => Action::Split,
+                    "downloads" => Action::Downloads,
                     _ => return,
                 };
                 self.action(a);
             }
             "allow" => self.toggle_allow(),
-            "revive" => self.act(Act::Revive, self.stage.hwnd),
+            "revive" => self.act(Act::Revive, self.stage().hwnd),
             "panel" => self.open_panel(match rest {
                 "history" => Section::History,
                 "downloads" => Section::Downloads,
                 "extensions" => Section::Extensions,
+                "passwords" => Section::Passwords,
                 _ => Section::Settings,
             }),
             "peek" => self.open_peek(),
+            "newtabs" => self.new_tabs(rest.parse().unwrap_or(5)),
+            "many" => {
+                let here = self.tabs.current().is_some_and(|t| t.blank());
+                self.end_edit();
+                let list = super::input::many(&rest.replace(' ', "\n")).unwrap_or_default();
+                self.open_many(&list, here);
+            }
+            "split" => first.into_iter().for_each(|i| self.split_with(i)),
+            "divide" => {
+                self.divider_to = rest.parse().ok();
+                self.kick();
+            }
+            "exts" => self.toggle_exts(),
+            "strip" => self.strip_hover(rest == "on"),
+            "extfile" => self.add_extension(crate::ext::Source::File(rest.into())),
+            "extstore" => self.add_extension(crate::ext::Source::Chrome(rest.into())),
+            "extopen" => num().first().into_iter().for_each(|i| self.act(Act::ExtOpen(*i as u8), self.main)),
+            "extoptions" => num().first().into_iter().for_each(|i| self.act(Act::ExtOptions(*i as u8), self.main)),
+            "ask" => {
+                let a = match rest {
+                    "add" => Act::AskAdd,
+                    "save" => Act::AskSave,
+                    "never" => Act::AskNever,
+                    _ => Act::AskClose,
+                };
+                self.act(a, self.main);
+            }
+            "note" => self.note("Extension added", rest),
+            "keepsite" => self.act(Act::KeepSite, self.main),
+            "unkeepsite" => self.act(Act::UnkeepSite(0), self.main),
+            "loginshow" => num().first().into_iter().for_each(|i| self.act(Act::LoginShow(*i as u16), self.main)),
+            "loginremove" => num().first().into_iter().for_each(|i| self.act(Act::LoginRemove(*i as u16), self.main)),
+            "account" => num().first().into_iter().for_each(|i| self.fill_account(self.tabs.active, *i as usize)),
+            "staysigned" => self.act(Act::StaySigned(rest == "on"), self.main),
+            "savepasswords" => self.act(Act::SavePasswords(rest == "on"), self.main),
+            "autoupdate" => self.act(Act::AutoUpdate(rest == "on"), self.main),
+            "lookupdate" => self.look_for_update(),
+            "upgrade" => self.act(Act::Upgrade, self.main),
+            "signins" => self.save_signins(),
+            "draft" => {
+                if self.editing {
+                    let (e, t) = (self.edit, rest.to_string());
+                    later(move || win::set_text(e, &t));
+                }
+            }
             "restoretabs" => self.act(Act::RestoreTabs(rest == "on"), self.main),
             "update" => self.act(Act::Update, self.main),
             "exttoggle" => num().first().into_iter().for_each(|i| self.act(Act::ExtToggle(*i as u8), self.main)),
@@ -124,6 +172,12 @@ impl App {
                 }
                 let _ = std::fs::write(rest, serde_json::Value::from(list).to_string());
             }
+            "loud" => {
+                self.loud = true;
+                let main = self.main;
+                later(move || win::set_foreground(main));
+            }
+            "focus" => self.focus_page(),
             "still" => STILL.store(rest == "on", Relaxed),
             "frames" => self.frames = Default::default(),
             "hover" => {
@@ -173,7 +227,7 @@ impl App {
                     "says": crate::ui::chrome::describe(self, t), "gen": t.gen, "view": t.view.is_some(), "suspended": t.suspended,
                     "audio": t.audio, "keep": t.keep_alive, "lite": t.lite, "blocked": t.blocked, "busy": t.busy, "memory": t.memory,
                     "y": t.page.y, "fields": t.page.fields.len(), "snapshot": t.snap_url, "active": t.id == self.tabs.active,
-                    "history": t.nav.entries.iter().map(|e| &e.url).collect::<Vec<_>>(), "at": t.nav.index, "pinned": t.pinned,
+                    "keys": t.keys, "draft": t.draft, "history": t.nav.entries.iter().map(|e| &e.url).collect::<Vec<_>>(), "at": t.nav.index, "pinned": t.pinned,
                     "icon": t.icon.is_some(), "capturing": t.capture.is_some(), "post": t.nav.current().is_some_and(|e| e.post),
                 })
             })
@@ -186,13 +240,20 @@ impl App {
         };
         let p = self.page_px();
         let page = [p.left, p.top, p.right, p.bottom];
-        let v = json!({
+        let more = json!({
+            "split": self.split.as_ref().map(|s| json!({"left": s.left, "right": s.right, "ratio": s.ratio, "ending": s.keep.is_some()})),
+            "shown": self.shown(), "panes": self.shown().iter().map(|i| { let r = self.tab_px(*i); [r.left, r.top, r.right, r.bottom] }).collect::<Vec<_>>(),
+            "ask": self.ask.as_ref().and(self.asked.as_ref()).map(|a| json!({"title": a.0.title, "detail": a.0.detail, "buttons": a.0.buttons.iter().map(|b| b.0).collect::<Vec<_>>()})),
+            "exts": self.exts.as_ref().map(|p| nodes(p.hwnd)), "line": self.line.is_some(), "editing": self.editing, "home": self.home, "typed": self.typed,
+            "download_news": self.download_news, "upgrade": crate::ui::chrome::upgrade(self), "logins": self.logins.len(), "kept_sites": block::rules(|r| r.sites.kept()),
+        });
+        let mut v = json!({
             "tabs": tabs,
             "total_mb": self.sample.total_mb(), "own_mb": self.sample.own_kb as f64 / 1024.0, "peak_mb": self.peak_mb,
             "processes": self.sample.web.iter().map(|p| json!({"pid": p.info.pid, "kind": p.info.kind, "mb": p.kb as f64 / 1024.0, "pages": self.tabs.list.iter().filter(|t| t.view.is_some() && t.frame.is_some_and(|f| p.info.frames.contains(&f))).map(|t| t.id).collect::<Vec<_>>(), "frames": p.info.frames.len()})).collect::<Vec<_>>(),
             "budget": self.settings.budget_mb, "layout": self.settings.layout, "folded": self.settings.sidebar_folded,
             "unload_after": self.settings.unload_after, "switch_ms": self.switch_ms, "controllers_made": self.controllers_made,
-            "stage": {"visible": self.stage.visible, "picture": self.stage.image.is_some(), "note": self.stage.note.as_ref().map(|n| &n.0)},
+            "stage": {"visible": self.stage().visible, "picture": self.stage().image.is_some(), "note": self.stage().note.as_ref().map(|n| &n.0), "home": self.stage().home},
             "script": self.script_result, "mica": self.mica, "scale": self.scale,
             "update": self.update.says(), "version": app_info::VERSION, "restore_tabs": self.settings.restore_tabs, "panel_nodes": self.panel.as_ref().map(|p| nodes(p.hwnd)),
             "nodes": nodes(self.main), "peek_nodes": self.peek.as_ref().map(|p| nodes(p.hwnd)),
@@ -205,6 +266,9 @@ impl App {
             },
             "extensions": self.extensions.iter().map(|e| json!([e.name, e.id, e.error])).collect::<Vec<_>>(),
         });
+        if let (Some(v), serde_json::Value::Object(m)) = (v.as_object_mut(), more) {
+            v.extend(m);
+        }
         let tmp = format!("{path}.tmp");
         if std::fs::write(&tmp, v.to_string()).is_ok() {
             let _ = std::fs::rename(tmp, path);

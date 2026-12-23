@@ -3,7 +3,8 @@
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Security::Cryptography::*;
 
 /// A WinHTTP handle that closes itself.
 struct Handle(*mut std::ffi::c_void);
@@ -38,8 +39,9 @@ fn split(url: &str) -> Option<(bool, &str, u16, &str)> {
 
 /// Fetches a file of at most `max` bytes, telling `progress` how many have arrived. Blocks, so
 /// it's only for worker threads. Returns the status code and the body; `None` if there's no
-/// connection. Follows redirects, but never from https to http.
-pub fn get(url: &str, max: usize, mut progress: impl FnMut(usize)) -> Option<(u32, Vec<u8>)> {
+/// connection. Follows redirects, but from https to http only with `signed`: for files whose
+/// signature is checked, because Microsoft's store sends its packages that way.
+pub fn get(url: &str, max: usize, signed: bool, mut progress: impl FnMut(usize)) -> Option<(u32, Vec<u8>)> {
     let (secure, host, port, path) = split(url)?;
     let (host, path) = (HSTRING::from(host), HSTRING::from(path));
     let accept: Vec<u16> = "Accept: application/vnd.github+json, */*".encode_utf16().collect();
@@ -52,6 +54,9 @@ pub fn get(url: &str, max: usize, mut progress: impl FnMut(usize)) -> Option<(u3
         let server = Handle::new(WinHttpConnect(session.0, &host, port, 0))?;
         let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let r = Handle::new(WinHttpOpenRequest(server.0, w!("GET"), &path, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags))?;
+        if signed {
+            WinHttpSetOption(Some(r.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS.to_ne_bytes())).ok()?;
+        }
         WinHttpSendRequest(r.0, Some(&accept), None, 0, 0, 0).ok()?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut()).ok()?;
         let (mut status, mut size) = (0u32, 4u32);
@@ -82,6 +87,36 @@ pub fn sha256(data: &[u8]) -> String {
         return String::new();
     }
     out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `sig` is the RSA signature (PKCS #1, SHA-256) of `parts`, one after the other, by the
+/// owner of `key`, a public key as certificates have it.
+pub fn is_signed(key: &[u8], sig: &[u8], parts: &[&[u8]]) -> bool {
+    // SAFETY: every buffer outlives the calls, lengths are those of the slices, and what Windows
+    // hands out is released before returning.
+    unsafe {
+        let mut hash = [0u8; 32];
+        let mut h = BCRYPT_HASH_HANDLE::default();
+        if BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, None, None, 0).is_err() {
+            return false;
+        }
+        let fed = parts.iter().all(|p| BCryptHashData(h, p, 0).is_ok()) && BCryptFinishHash(h, &mut hash, 0).is_ok();
+        let _ = BCryptDestroyHash(h);
+        let (mut info, mut size) = (std::ptr::null_mut::<CERT_PUBLIC_KEY_INFO>(), 0u32);
+        if !fed || CryptDecodeObjectEx(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, key, CRYPT_DECODE_ALLOC_FLAG, None, Some((&raw mut info).cast()), &mut size).is_err() {
+            return false;
+        }
+        let mut k = BCRYPT_KEY_HANDLE::default();
+        let got = CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, info, CRYPT_IMPORT_PUBLIC_KEY_FLAGS(0), None, &mut k).is_ok();
+        let _ = LocalFree(Some(HLOCAL(info.cast())));
+        if !got {
+            return false;
+        }
+        let pad = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: BCRYPT_SHA256_ALGORITHM };
+        let good = BCryptVerifySignature(k, Some((&raw const pad).cast()), &hash, sig, BCRYPT_PAD_PKCS1).is_ok();
+        let _ = BCryptDestroyKey(k);
+        good
+    }
 }
 
 #[cfg(test)]

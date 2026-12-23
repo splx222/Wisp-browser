@@ -2,6 +2,21 @@
 
 use std::fmt::Write;
 
+/// Several addresses pasted at once, one per line or with spaces between them.
+pub fn many(text: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let is_url = |w: &&str| !w.contains(char::is_whitespace) && (w.starts_with("http://") || w.starts_with("https://") || looks_like_host(w));
+    let list = if lines.len() > 1 && lines.iter().all(is_url) {
+        lines
+    } else if words.len() > 1 && words.iter().all(is_url) {
+        words
+    } else {
+        return None;
+    };
+    Some(list.into_iter().take(200).filter_map(|w| to_url(w, "")).collect())
+}
+
 /// A URL if it looks like one, otherwise a search. Nothing is sent anywhere until Enter.
 pub fn to_url(typed: &str, search: &str) -> Option<String> {
     let t = typed.trim();
@@ -68,6 +83,14 @@ pub fn domain(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_addresses() {
+        assert_eq!(many("a.com\r\n\r\nhttps://b.org/x y"), None);
+        assert_eq!(many("a.com\r\n https://b.org/x\n"), Some(vec!["https://a.com".into(), "https://b.org/x".into()]));
+        assert_eq!(many("a.com b.org").map(|v| v.len()), Some(2));
+        assert_eq!((many("a.com"), many("how to a.com b.org")), (None, None));
+    }
 
     #[test]
     fn urls_and_searches() {

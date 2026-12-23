@@ -259,17 +259,18 @@ def check_crash():
 
 
 def check_clean():
-    """12: only tabs, field, page."""
+    """12: only tabs, field, page and the few buttons the user asked for."""
     with start("clean") as a:
         n = [x["act"] for x in a.wait(lambda: a.state()["nodes"], 10)]; shot(a.h, OUT / "clean.png")
-        say("12 a fresh window has nothing but tab, field and window buttons", all(x.split("(")[0] in ("Tab", "Field", "Memory", "Minimize", "Maximize", "CloseWindow", "Min", "Max", "Close") for x in n) and len(n) == 6, str(n))
+        say("12 a fresh window has nothing but tab, field and the agreed buttons", all(x.split("(")[0] in ("Tab", "Field", "Memory", "Minimize", "Maximize", "CloseWindow", "NewTab", "ExtMenu", "Split", "Downloads") for x in n) and len(n) == 10, str(n))
 
 
 def check_icons():
     """14: a black and a white favicon can be made out in both themes and layouts, Live and Unloaded."""
     with start("icons") as a:
         a.do("dpi 96"); a.do("size 900 600"); a.do("cursor 700 400"); a.do("unloadafter Immediately")
-        a.do("go " + site.url("black")); a.loaded(0); a.do("newtab " + site.url("white")); a.loaded(1); a.do("newtab " + site.url("other")); a.loaded(2)
+        for i, n in enumerate(("black", "white", "other")):  # Each icon first: a tab that's gone can't fetch it.
+            a.do(("newtab " if i else "go ") + site.url(n)); a.loaded(i); a.wait(lambda: a.tab(i)["icon"], 10)
         a.wait(lambda: all(t["icon"] for t in a.state()["tabs"]), 10)
         at, r = w.POINT(), w.RECT(); u.ClientToScreen(a.h, ctypes.byref(at)); u.GetWindowRect(a.h, ctypes.byref(r))
         got = {}

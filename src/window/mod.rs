@@ -7,9 +7,11 @@
 
 pub mod app;
 mod automation;
+mod extras;
 pub mod input;
 pub mod keys;
 mod pointer;
+mod split;
 mod views;
 
 use crate::ui::win::{self, Copied};
@@ -18,6 +20,7 @@ use crate::web::{Env, ProcessInfo, View, WebEvent};
 use app::App;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -46,18 +49,26 @@ pub enum Event {
     /// Processes, and each tab's main frame if they were asked for.
     Sample(Vec<ProcessInfo>, Option<Vec<(u64, u32)>>),
     Extension(String, Result<String, String>),
+    /// A new one was fetched and unpacked into this folder.
+    ExtensionAdded(Result<String, &'static str>),
+    /// The cookies are put aside.
+    SignedOff,
     /// A menu closed: the tab it was for (0 for the window) and the chosen item.
     Menu(u64, usize),
     Script(String),
 }
 
-type Job = Box<dyn FnOnce()>;
+/// What to do, and where it was asked for, so that a test run can name what took long.
+type Job = (Box<dyn FnOnce()>, &'static std::panic::Location<'static>);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static JOBS: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
+    /// Jobs of `when_ready` that Edge didn't answer for yet, and since when.
+    static WAITING: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
+    static WAITS_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     static RUNNING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -71,9 +82,66 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     r
 }
 
+/// Shows a menu. It has a message loop of its own, so jobs must go on running meanwhile.
+pub fn menu_open(main: HWND, at: windows::Win32::Foundation::POINT, list: &[win::MenuItem]) -> usize {
+    RUNNING.set(false);
+    let chosen = win::menu(main, at, list);
+    RUNNING.set(true);
+    chosen
+}
+
+/// Lets the pointer move or resize the window, as if its title bar was pressed. Windows does that in
+/// a message loop of its own too.
+pub fn drag_window(main: HWND, how: u32) {
+    let p = win::cursor();
+    RUNNING.set(false);
+    win::capture_mouse(None);
+    win::send(main, WM_NCLBUTTONDOWN, how as usize, ((p.y as isize & 0xffff) << 16) | (p.x as isize & 0xffff));
+    RUNNING.set(true);
+}
+/// The dialog for choosing an extension's file.
+pub fn pick_package(main: HWND) -> Option<String> {
+    RUNNING.set(false);
+    let p = win::pick_package(main);
+    RUNNING.set(true);
+    p
+}
+
 /// Queues something that may call into WebView2 or make Windows send messages.
+#[track_caller]
 pub fn later(f: impl FnOnce() + 'static) {
-    JOBS.with(|j| j.borrow_mut().push_back(Box::new(f)));
+    let from = std::panic::Location::caller();
+    JOBS.with(|j| j.borrow_mut().push_back((Box::new(f), from)));
+}
+
+/// Queues something that has to wait for Edge's process, which draws the pages. While that one is
+/// too busy to answer, the job waits its turn and Wisp carries on.
+#[track_caller]
+pub fn when_ready(f: impl FnOnce() + 'static) {
+    let from = std::panic::Location::caller();
+    later(move || {
+        if WAITING.with(|w| w.borrow().is_empty()) && win::responds(MAIN.get(), 40) {
+            return f();
+        }
+        WAITING.with(|w| w.borrow_mut().push_back((Box::new(f), from)));
+        if WAITS_SINCE.get().is_none() {
+            WAITS_SINCE.set(Some(Instant::now()));
+        }
+        win::set_timer(MAIN.get(), app::T_READY, 50);
+    });
+}
+/// Another go for the jobs of `when_ready` that had to wait. Returns for how long they have.
+fn try_again() -> Duration {
+    later(|| {
+        if win::responds(MAIN.get(), 8) {
+            WAITS_SINCE.set(None);
+            let list = WAITING.take();
+            JOBS.with(|j| j.borrow_mut().extend(list));
+        } else {
+            win::set_timer(MAIN.get(), app::T_READY, 50);
+        }
+    });
+    WAITS_SINCE.get().map_or(Duration::ZERO, |t| t.elapsed())
 }
 
 /// Runs jobs in order. A job that leads back here leaves its jobs to the outer loop.
@@ -81,8 +149,12 @@ fn run_jobs() {
     if RUNNING.replace(true) {
         return;
     }
-    while let Some(f) = JOBS.with(|j| j.borrow_mut().pop_front()) {
+    while let Some((f, from)) = JOBS.with(|j| j.borrow_mut().pop_front()) {
+        let t = Instant::now();
         f();
+        if t.elapsed().as_millis() > 60 {
+            crate::app_info::log(&format!("slow: {} ms at {from}", t.elapsed().as_millis()));
+        }
     }
     RUNNING.set(false);
 }
@@ -101,6 +173,7 @@ static WORKER: std::sync::Mutex<Vec<Done>> = std::sync::Mutex::new(Vec::new());
 enum Done {
     Thumb(u64, Vec<u8>),
     Update(Update),
+    Extension(Result<String, &'static str>),
 }
 
 fn deliver(main: isize, d: Done) {
@@ -125,11 +198,24 @@ pub fn find_update() {
     std::thread::spawn(move || update::run(|u| deliver(main, Done::Update(u))));
 }
 
+/// Only asks whether there is one.
+pub fn look_for_update() {
+    let main = MAIN.get().0 as isize;
+    std::thread::spawn(move || update::look().into_iter().for_each(|u| deliver(main, Done::Update(u))));
+}
+
+/// Fetches and unpacks an extension on another thread.
+pub fn add_extension(from: crate::ext::Source, engine: String) {
+    let main = MAIN.get().0 as isize;
+    std::thread::spawn(move || deliver(main, Done::Extension(crate::ext::add(&from, &engine))));
+}
+
 fn drain_events() {
     for d in WORKER.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         let e = match d {
             Done::Thumb(id, t) => Event::Thumb(id, t),
             Done::Update(u) => Event::Update(u),
+            Done::Extension(r) => Event::ExtensionAdded(r),
         };
         EVENTS.with(|q| q.borrow_mut().push_back(e));
     }
@@ -242,7 +328,13 @@ extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             key.and_then(|k| with_app(|a| a.action(k))).map(|()| LRESULT(1))
         }
         WM_GETOBJECT => crate::ui::uia::get_object(h, w, l),
-        WM_CLOSE => with_app(App::begin_exit).map(|()| done),
+        WM_CLOSE => {
+            // Never the default, which would close without saving.
+            if with_app(App::begin_exit).is_none() {
+                win::post(h, WM_CLOSE, 0, 0);
+            }
+            Some(done)
+        }
         WM_QUERYENDSESSION => Some(LRESULT(1)),
         WM_ENDSESSION if w.0 != 0 => with_app(App::save_all).map(|()| done),
         WM_DESTROY => {
@@ -259,7 +351,7 @@ extern "system" fn popup_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
     let handled = match m {
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_PAINT => with_app(|a| a.paint(h)).map(|()| done),
-        WM_NCHITTEST if with_app(|a| a.is_card(h)).unwrap_or(false) => Some(LRESULT(HTTRANSPARENT as isize)),
+        WM_NCHITTEST if with_app(|a| a.is_card(h) || a.stage_moves(h, point(l).0, point(l).1)).unwrap_or(false) => Some(LRESULT(HTTRANSPARENT as isize)),
         WM_MOUSEACTIVATE if with_app(|a| !a.takes_focus(h)).unwrap_or(true) => Some(LRESULT(MA_NOACTIVATE as isize)),
         WM_ACTIVATE if w.0 & 0xffff == 0 => {
             with_app(|a| a.popup_left(h));

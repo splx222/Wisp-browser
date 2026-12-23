@@ -10,6 +10,7 @@ use super::theme::Col;
 use super::{Act, Rect, Role};
 use crate::storage::settings::UnloadAfter;
 use crate::tabs::{state::State, Tab};
+use crate::update::Update;
 use crate::window::app::App;
 use std::rc::Rc;
 
@@ -18,8 +19,14 @@ pub const FIELD_ROW: f32 = 36.0;
 /// Height of the whole top frame, with the line under it.
 pub const TOP: f32 = STRIP + FIELD_ROW + 1.0;
 pub const FOLDED: f32 = 48.0;
-const BUTTON: f32 = 46.0;
-const SIDE_BUTTON: f32 = 36.0;
+/// One of the window's buttons. They stand in the window's top right corner in every layout; the
+/// page is cut out around them.
+const BUTTON: f32 = 44.0;
+pub const BUTTON_H: f32 = 32.0;
+/// How far down the invisible strip reaches that moves the window when the page goes up to the top.
+pub const GRIP: f32 = BUTTON_H;
+/// The sidebar's row of buttons at its bottom.
+const FOOT: f32 = 40.0;
 const NARROWEST: f32 = 36.0;
 const WIDEST: f32 = 200.0;
 const ROW: f32 = 34.0;
@@ -41,12 +48,13 @@ pub struct Shape {
     pub fold: f32,
 }
 
-/// Where tabs go within a frame. `fold` is 0 or 1 here.
+/// Where tabs go within a frame. `fold` is 0 or 1 here. Down the side, the row for a new tab stays
+/// free below them.
 fn tab_area(s: Shape) -> Rect {
     match (s.face, s.fold > 0.5) {
         (Face::Top, _) => Rect::new(8.0, 4.0, (s.w - 8.0 - 3.0 * BUTTON - 44.0).max(NARROWEST), STRIP - 4.0),
-        (Face::Side, false) => Rect::new(8.0, 84.0, (s.w - 16.0).max(0.0), (s.h - 84.0 - 8.0).max(0.0)),
-        (Face::Side, true) => Rect::new(6.0, 100.0, FOLDED - 12.0, (s.h - 100.0 - 8.0).max(0.0)),
+        (Face::Side, false) => Rect::new(8.0, 84.0, (s.w - 16.0).max(0.0), (s.h - 84.0 - ROW - FOOT).max(0.0)),
+        (Face::Side, true) => Rect::new(6.0, 44.0, FOLDED - 12.0, (s.h - 44.0 - ROW - 2.0 * FOOT).max(0.0)),
     }
 }
 
@@ -182,17 +190,13 @@ pub fn drag_pull(app: &App, s: Shape, d: &Drag) -> f32 {
 /// One whole frame. The peeking sidebar draws the same one into its own window.
 pub fn draw(app: &App, c: &mut Canvas, s: Shape) {
     let open = 1.0 - s.fold;
-    c.faded(open, |c| draw_field(app, c, field_rect(s.face, s.w), s.fold == 0.0));
-    window_buttons(app, c, s);
+    c.faded(open, |c| draw_field(app, c, field_rect(app, s.face, s.w), s.fold == 0.0));
     draw_tabs(app, c, s);
+    tools(app, c, s);
     let line = app.theme.line;
     match s.face {
         Face::Top => c.fill(Rect::new(0.0, TOP - c.px, s.w, c.px), line),
         Face::Side => {
-            let r = Rect::new(8.0, 2.0, 28.0, 28.0);
-            let peek = c.peek;
-            let (name, glyph) = if peek { ("Keep the sidebar open", '\u{E718}') } else { ("Hide the sidebar", '\u{E89F}') };
-            shown_button(app, c, (r, Act::ToggleSidebar, name, glyph, 12.0), app.hot_side && s.fold == 0.0);
             // The one line between frame and page. It lights up where it can be dragged.
             c.fill(Rect::new(s.w + 1.0 - c.px, 0.0, c.px, s.h), line);
             let on = matches!(app.hover, Some((_, Act::Edge))) || app.press.as_ref().is_some_and(|p| p.act == Act::Edge);
@@ -202,6 +206,81 @@ pub fn draw(app: &App, c: &mut Canvas, s: Shape) {
             }
             c.node(Rect::new(s.w - 4.0, 0.0, 5.0, s.h), Act::Edge, Role::Text, "", false);
         }
+    }
+}
+
+/// Whether there's a newer Wisp to show the arrow for.
+pub fn upgrade(app: &App) -> bool {
+    matches!(app.update, Update::Available(_) | Update::Loading(..) | Update::Ready(_))
+}
+
+/// The few buttons beside the field, or in the sidebar's first row and its two lower corners.
+fn tools(app: &App, c: &mut Canvas, s: Shape) {
+    let open = 1.0 - s.fold;
+    let settled = s.fold == 0.0 || s.fold == 1.0;
+    let at = |x: f32, y: f32| Rect::new(x, y, 28.0, 28.0);
+    let arrow = c.fx.on(Key::Show, id(Act::Upgrade), upgrade(app));
+    let (exts, split, downloads, arrow_at) = match s.face {
+        Face::Top => {
+            let (x, y) = (s.w - 8.0, STRIP + 1.0);
+            (at(x - 58.0, y), at(x - 88.0, y), at(x - 28.0, y), at(x - 118.0, y))
+        }
+        Face::Side => {
+            let to = |a: Rect, b: Rect| a.mix(b, s.fold);
+            let low = s.h - 34.0;
+            (to(at(38.0, 5.0), at(10.0, 8.0)), at(68.0, 5.0), to(at(s.w - 36.0, low), at(10.0, low)), to(at(8.0, low), at(10.0, low - 32.0)))
+        }
+    };
+    if s.face == Face::Side {
+        let (name, glyph) = if c.peek { ("Keep the sidebar open", '\u{E718}') } else { ("Hide the sidebar", '\u{E89F}') };
+        c.faded(open, |c| tool(app, c, at(8.0, 5.0), Act::ToggleSidebar, name, glyph, open == 1.0));
+    }
+    tool(app, c, exts, Act::ExtMenu, "Extensions", '\u{EA86}', settled);
+    let two = app.split_shown().is_some();
+    let on = c.fx.on(Key::Select, id(Act::Split), two);
+    c.faded(open, |c| {
+        c.round(split, CORNER, app.theme.accent.alpha(0.18 * on));
+        tool(app, c, split, Act::Split, if two { "Back to one page" } else { "Split screen" }, '\u{E89A}', open == 1.0);
+    });
+    tool(app, c, downloads, Act::Downloads, "Downloads", '\u{E896}', settled);
+    let news = c.fx.on(Key::Show, id("downloads"), app.download_news);
+    c.circle(downloads.right() - 5.0, downloads.y + 6.0, 3.0 * news, app.theme.accent);
+    if arrow > 0.0 || upgrade(app) {
+        c.faded(arrow.max(0.005), |c| {
+            let (r, th) = (arrow_at, &app.theme);
+            let hot = heat(app, c.fx, Act::Upgrade);
+            c.round(r, CORNER, th.accent.alpha(0.16 + 0.12 * hot));
+            let (x, y) = (r.x + 14.0, r.y + 14.0);
+            let name = match &app.update {
+                Update::Loading(v, p) => {
+                    c.arc((x, y), 9.0, (0.0, 0.999), th.line, 2.0);
+                    let p = c.fx.ease(Key::W, id("update"), (f32::from(*p) / 100.0).max(0.04));
+                    c.arc((x, y), 9.0, (-0.25, p.min(0.999)), th.accent, 2.0);
+                    format!("Getting Wisp {v}")
+                }
+                Update::Ready(v) => {
+                    c.glyph('\u{E72C}', r, 13.0, th.accent);
+                    format!("Restart to use Wisp {v}")
+                }
+                Update::Available(v) => {
+                    c.glyph('\u{E74A}', r, 13.0, th.accent);
+                    format!("Update to Wisp {v}")
+                }
+                _ => String::new(),
+            };
+            if settled && !name.is_empty() {
+                c.node(r, Act::Upgrade, Role::Button, name, false);
+            }
+        });
+    }
+}
+
+fn tool(app: &App, c: &mut Canvas, r: Rect, act: Act, name: &str, glyph: char, node: bool) {
+    let hot = heat(app, c.fx, act);
+    c.round(r, CORNER, app.theme.hover.alpha(hot));
+    c.glyph(glyph, r, 13.0, app.theme.dim.mix(app.theme.text, hot));
+    if node {
+        c.node(r, act, Role::Button, name, false);
     }
 }
 
@@ -302,7 +381,7 @@ fn draw_tabs(app: &App, c: &mut Canvas, s: Shape) {
                 lifted = Some((t, at));
             }
             None if seen(&on_screen(r)) => {
-                let look = Look::of(t, t.id == app.tabs.active);
+                let look = Look::of(t, app.is_shown(t.id));
                 c.faded(show.max(0.005), |c| draw_tab(app, c, &look, on_screen(r), (to.w, to.h), s, Some(t)));
             }
             None => {}
@@ -315,15 +394,22 @@ fn draw_tabs(app: &App, c: &mut Canvas, s: Shape) {
         draw_tab(app, c, &Look::of(t, true), r, (r.w, r.h), s, Some(t));
     }
     c.unclip();
-    // "+" only shows while the pointer is among the tabs.
     let r = if top {
         Rect::new(l.area.x + l.len.min(l.area.w) + 4.0, 8.0, 28.0, 28.0)
     } else {
-        Rect::new(l.area.x, l.area.y + l.len.min(l.area.h - ROW), l.area.w, ROW - 2.0)
+        Rect::new(l.area.x, l.area.y + l.len.min(l.area.h), l.area.w, ROW - 2.0)
     };
     let k = id(Act::NewTab);
     let r = Rect { x: fx.ease(Key::X, k, r.x), y: fx.ease(Key::Y, k, r.y), ..r };
-    shown_button(app, c, (r, Act::NewTab, "New tab", '\u{E710}', 11.0), app.hot_tabs || app.tabs.list.is_empty());
+    let hot = heat(app, fx, Act::NewTab);
+    let col = app.theme.dim.mix(app.theme.text, hot);
+    c.round(r, CORNER, app.theme.hover.alpha(hot));
+    let icon = Rect::new(mix(r.x + 10.0, r.x + (r.w - 16.0) / 2.0, if top { 1.0 } else { s.fold }), r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
+    c.glyph('\u{E710}', icon, 11.0, col);
+    if !top {
+        c.faded(1.0 - s.fold, |c| c.text("New tab", Rect::new(icon.right() + 10.0, r.y, (r.w - 44.0).max(0.0), r.h), TITLE, col));
+    }
+    c.node(r, Act::NewTab, Role::Button, "New tab", false);
 }
 
 fn tab_body(r: Rect, f: Face) -> Rect {
@@ -348,6 +434,9 @@ fn draw_tab(app: &App, c: &mut Canvas, l: &Look, r: Rect, full: (f32, f32), s: S
     if hov > 0.0 && sel < 1.0 {
         c.round(body, CORNER, th.hover.alpha(hov * (1.0 - sel)));
     }
+    // The other of two pages side by side.
+    let pair = fx.on(Key::Select, id((l.id, "pair")), !selected && tab.is_some_and(|t| app.is_shown(t.id)));
+    c.round(body, CORNER, th.selected.alpha(0.55 * pair * (1.0 - sel)));
     if sel > 0.0 {
         c.round(body, CORNER, th.selected.alpha(sel));
         // The marker sits on the tab's edge, in the accent colour, and grows from its middle.
@@ -445,8 +534,11 @@ pub fn draw_icon(app: &App, c: &mut Canvas, l: &Look, r: Rect) {
             }
         }
     }
-    // No favicon: the first letter of the site.
+    // No favicon: the first letter of the site, or the logo on an empty tab.
     c.faded((1.0 - pic) * mix(0.6, 1.0, col), |c| {
+        if l.letter.is_empty() {
+            return super::stage::logo(c, r, 0.0, app.theme.text);
+        }
         c.tile(r, app.theme.line);
         c.text(&l.letter, r, Font { size: 10.0, ..TITLE }.align(Align::Center).bold(true), app.theme.text);
     });
@@ -524,6 +616,8 @@ pub fn describe(app: &App, t: &Tab) -> String {
                 "playing audio"
             } else if t.keep_alive {
                 "Keep alive"
+            } else if t.site_kept() {
+                "never unloads"
             } else {
                 "still busy"
             };
@@ -544,26 +638,14 @@ fn heat(app: &App, fx: &Table, act: Act) -> f32 {
     fx.on(Key::Hover, id(act), app.hover.is_some_and(|h| h.1 == act))
 }
 
-fn button(app: &App, c: &mut Canvas, r: Rect, act: Act, name: &str, glyph: char, size: f32) {
-    let hot = heat(app, c.fx, act);
-    if hot > 0.0 {
-        c.round(r, CORNER, app.theme.hover.alpha(hot));
-    }
-    c.glyph(glyph, r, size, app.theme.text);
-    c.node(r, act, Role::Button, name, false);
+/// Where the window's buttons are, in a window `w` wide.
+pub fn buttons_rect(w: f32) -> Rect {
+    Rect::new(w - 3.0 * BUTTON, 0.0, 3.0 * BUTTON, BUTTON_H)
 }
 
-/// A button that fades in and out as it's needed.
-fn shown_button(app: &App, c: &mut Canvas, (r, act, name, glyph, size): (Rect, Act, &str, char, f32), on: bool) {
-    let show = c.fx.on(Key::Show, id(act), on);
-    if on {
-        c.faded(show.max(0.005), |c| button(app, c, r, act, name, glyph, size));
-    } else {
-        c.faded(show, |c| c.glyph(glyph, r, size, app.theme.text));
-    }
-}
-
-fn window_buttons(app: &App, c: &mut Canvas, s: Shape) {
+/// The window's buttons, on a canvas of their own. `edge` is how much of the line towards the page
+/// shows, for when the page goes up to the top.
+pub fn window_buttons(app: &App, c: &mut Canvas, edge: f32) {
     let max = if app.maximized { '\u{E923}' } else { '\u{E922}' };
     let list = [
         (Act::Minimize, '\u{E921}', "Minimize"),
@@ -571,14 +653,7 @@ fn window_buttons(app: &App, c: &mut Canvas, s: Shape) {
         (Act::CloseWindow, '\u{E8BB}', "Close window"),
     ];
     for (i, (act, glyph, name)) in list.into_iter().enumerate() {
-        let i = i as f32;
-        let r = match s.face {
-            Face::Top => Rect::new(s.w - (3.0 - i) * BUTTON, 0.0, BUTTON, 32.0),
-            // Stacked in the folded column, close on top where a corner click finds it.
-            Face::Side => {
-                Rect::new(s.w - (3.0 - i) * SIDE_BUTTON, 0.0, SIDE_BUTTON, 32.0).mix(Rect::new(0.0, (2.0 - i) * 30.0, s.w, 30.0), s.fold)
-            }
-        };
+        let r = Rect::new(i as f32 * BUTTON, 0.0, BUTTON, BUTTON_H);
         let hot = heat(app, c.fx, act);
         let red = act == Act::CloseWindow;
         if hot > 0.0 {
@@ -587,11 +662,14 @@ fn window_buttons(app: &App, c: &mut Canvas, s: Shape) {
         c.glyph(glyph, r, 10.0, if red { app.theme.text.mix(Col(0xffffff, 1.0), hot) } else { app.theme.text });
         c.node(r, act, Role::Button, name, false);
     }
+    c.fill(Rect::new(0.0, 0.0, c.px, c.h), app.theme.line.alpha(edge));
+    c.fill(Rect::new(c.px, c.h - c.px, c.w - c.px, c.px), app.theme.line.alpha(edge));
 }
 
-pub fn field_rect(f: Face, w: f32) -> Rect {
+pub fn field_rect(app: &App, f: Face, w: f32) -> Rect {
     match f {
-        Face::Top => Rect::new(8.0, STRIP, w - 16.0, FIELD_ROW - 6.0),
+        // Beside it: split, extensions, downloads, and the arrow if there's an update.
+        Face::Top => Rect::new(8.0, STRIP, w - 16.0 - if upgrade(app) { 124.0 } else { 94.0 }, FIELD_ROW - 6.0),
         _ => Rect::new(8.0, 40.0, w - 16.0, 32.0),
     }
 }
@@ -603,6 +681,7 @@ pub struct FieldLayout {
     pub reload: Option<Rect>,
     pub text: Rect,
     pub shield: Option<Rect>,
+    pub key: Option<Rect>,
     pub lite: Option<Rect>,
     pub memory: Rect,
     pub memory_text: String,
@@ -627,21 +706,22 @@ pub fn field_layout(app: &App, r: Rect) -> FieldLayout {
         end -= w;
         Rect::new(end, r.y + 3.0, w - 2.0, r.h - 6.0)
     };
-    let total = app.sample.total_mb();
+    let total = app.shown_mb;
     let memory_text = match app.settings.budget_mb {
         Some(b) if wide => format!("{total} / {b} MB"),
         _ => format!("{total} MB"),
     };
     let memory = right(app.gfx.measure(&memory_text, SMALL, 400.0).0 + 16.0);
     let lite_on = t.is_some_and(|t| t.lite && !t.blank());
-    let over = app.hover.is_some_and(|h| matches!(h.1, Act::Field | Act::Back | Act::Forward | Act::Reload | Act::Shield | Act::Lite | Act::Memory));
+    let over = app.hover.is_some_and(|h| matches!(h.1, Act::Field | Act::Back | Act::Forward | Act::Reload | Act::Shield | Act::Lite | Act::Key | Act::Memory));
     let hovered = over && t.is_some_and(|t| !t.blank()) && !app.editing;
     let lite = (lite_on || hovered).then(|| right(36.0));
     let blocked = t.map_or(0, |t| t.blocked);
     let allowed = app.site_allowed();
     let shield = (blocked > 0 || allowed || hovered).then(|| right(if allowed { 24.0 } else { 24.0 + 7.0 * blocked.to_string().len() as f32 }));
+    let key = t.is_some_and(|t| t.keys > 0 && !t.blank()).then(|| right(26.0));
     let text = Rect::new(x + 8.0, r.y + 2.0, (end - x - 12.0).max(10.0), r.h - 4.0);
-    FieldLayout { back, forward, reload, text, shield, lite, memory, memory_text }
+    FieldLayout { back, forward, reload, text, shield, key, lite, memory, memory_text }
 }
 
 const SMALL: Font = Font { size: 11.0, ..TITLE };
@@ -663,7 +743,8 @@ fn slot(fx: &Table, act: Act, r: Option<Rect>) -> Option<(Rect, f32)> {
 fn draw_field(app: &App, c: &mut Canvas, r: Rect, nodes: bool) {
     let (th, fx) = (&app.theme, c.fx);
     c.round(r, CORNER, th.field);
-    let edit = fx.on(Key::Select, id(Act::Field), app.editing);
+    let here = app.editing && !app.home;
+    let edit = fx.on(Key::Select, id(Act::Field), here);
     if edit > 0.0 {
         c.outline(r, CORNER, th.accent.alpha(edit), 1.5);
     }
@@ -678,7 +759,7 @@ fn draw_field(app: &App, c: &mut Canvas, r: Rect, nodes: bool) {
     let x = fx.ease(Key::X, k, l.text.x);
     let end = x.max(fx.ease(Key::W, k, l.text.right()));
     let text = Rect { x, w: end - x, ..l.text };
-    if app.editing {
+    if here {
         // Under the EDIT, for when that isn't there: while the frame moves, and until Windows shows it.
         c.text(&app.typed, text, FIELD, th.text);
     } else {
@@ -736,6 +817,15 @@ fn draw_field(app: &App, c: &mut Canvas, r: Rect, nodes: bool) {
             }
         });
     }
+    if let Some((s, show)) = slot(fx, Act::Key, l.key) {
+        c.faded(show, |c| {
+            chip(c, s, Act::Key, false);
+            c.glyph('\u{E8D7}', s, 12.0, th.text);
+            if nodes && l.key.is_some() {
+                c.node(s, Act::Key, Role::Button, "Saved sign-ins for this site", false);
+            }
+        });
+    }
     if let Some((s, show)) = slot(fx, Act::Lite, l.lite) {
         c.faded(show, |c| {
             let on = t.is_some_and(|t| t.lite);
@@ -750,7 +840,7 @@ fn draw_field(app: &App, c: &mut Canvas, r: Rect, nodes: bool) {
     chip(c, l.memory, Act::Memory, false);
     c.text(&l.memory_text, l.memory, SMALL.align(Align::Center), if over { th.warn } else { th.dim });
     if nodes {
-        c.node(l.memory, Act::Memory, Role::Button, format!("Wisp uses {} MB, click for details", app.sample.total_mb()), false);
+        c.node(l.memory, Act::Memory, Role::Button, format!("Wisp uses {} MB, click for details", app.shown_mb), false);
     }
 }
 
@@ -761,12 +851,12 @@ mod tests {
     #[test]
     fn top_tabs_shrink_evenly_down_to_the_icon() {
         let s = Shape { face: Face::Top, w: 990.0, h: TOP, fold: 0.0 };
-        assert_eq!(tab_area(s).w, 800.0);
+        assert_eq!(tab_area(s).w, 806.0);
         let rects = |p: &[bool]| tab_rects(p, s, None);
         let (r, len) = rects(&[false; 2]);
         assert_eq!((r[0].w, len), (WIDEST, 2.0 * WIDEST));
         let (r, len) = rects(&[false; 10]);
-        assert_eq!((r[9].w, len), (80.0, 800.0));
+        assert!((r[9].w - 80.6).abs() < 0.01 && (len - 806.0).abs() < 0.01);
         let (r, len) = rects(&[false; 50]);
         assert_eq!((r[0].w, len), (NARROWEST, 50.0 * NARROWEST));
         let (r, _) = rects(&[true, false, false]);

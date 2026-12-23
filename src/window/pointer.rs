@@ -28,6 +28,7 @@ pub fn message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             let p = win::to_client(h, x, y);
             with_app(|a| {
                 a.hover_at(h, p.x, p.y);
+                a.over_strip(h, p.x, p.y);
                 win::track_leave(h, true);
                 // Overshooting the hidden sidebar's edge lands on the window's border.
                 if w.0 as u32 == HTLEFT {
@@ -80,6 +81,7 @@ pub fn message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             let p = win::to_screen(h, x, y);
             with_app(|a| match a.under(h, x, y) {
                 Some(Act::Tab(id) | Act::CloseTab(id)) => a.tab_menu(id, p),
+                Some(Act::NewTab) => a.new_tab_menu(p),
                 _ if h == a.main || h == a.edge || a.is_peek(h) => a.window_menu(p),
                 _ => {}
             })?;
@@ -95,7 +97,7 @@ pub fn message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             done
         }
         WM_SETCURSOR => {
-            let edge = with_app(|a| matches!(a.hover, Some((_, Act::Edge))) || a.press.as_ref().is_some_and(|p| p.act == Act::Edge))?;
+            let edge = with_app(|a| matches!(a.hover, Some((_, Act::Edge | Act::Divider))) || a.press.as_ref().is_some_and(|p| matches!(p.act, Act::Edge | Act::Divider)))?;
             edge.then(|| {
                 win::set_size_cursor();
                 LRESULT(1)
@@ -108,6 +110,21 @@ pub fn message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
 impl App {
     pub fn under(&self, h: HWND, x: i32, y: i32) -> Option<Act> {
         hit(self.nodes(h), x as f32 / self.scale, y as f32 / self.scale)
+    }
+
+    /// What can be dragged there without being a button.
+    fn grabbable(&self, h: HWND, x: i32) -> Option<Act> {
+        if self.on_edge(h, x) {
+            Some(Act::Edge)
+        } else {
+            self.on_divider(h, x).then_some(Act::Divider)
+        }
+    }
+    /// The pointer is on the frame: above an empty tab that's the strip that moves the window.
+    fn over_strip(&mut self, h: HWND, x: i32, y: i32) {
+        let r = self.page_px();
+        let on = h == self.main && x >= r.left && (y as f32) < chrome::GRIP * self.scale && self.under(h, x, y).is_none();
+        self.strip_hover(on);
     }
 
     /// The sidebar edge isn't a button, so `hit` skips it; it only counts for dragging.
@@ -136,12 +153,12 @@ impl App {
             Some(Act::Maximize) => HTMAXBUTTON,
             Some(Act::CloseWindow) => HTCLOSE,
             Some(_) => HTCLIENT,
-            None if self.on_edge(self.main, p.x) => HTCLIENT,
+            None if self.grabbable(self.main, p.x).is_some() => HTCLIENT,
             None => {
                 let s = self.shape_in(self.main);
                 let caption = match s.face {
                     Face::Top => cy < chrome::STRIP,
-                    Face::Side => cx < s.w && (cy < 36.0 || s.fold > 0.0),
+                    Face::Side => cy < chrome::GRIP || (cx < s.w && s.fold > 0.0),
                 };
                 if caption {
                     HTCAPTION
@@ -161,7 +178,7 @@ impl App {
 
     pub fn hover_at(&mut self, h: HWND, x: i32, y: i32) {
         self.pointer = Some((h, x, y));
-        let now = self.under(h, x, y).or_else(|| self.on_edge(h, x).then_some(Act::Edge)).map(|a| (h, a));
+        let now = self.under(h, x, y).or_else(|| self.grabbable(h, x)).map(|a| (h, a));
         let (cx, cy) = (x as f32 / self.scale, y as f32 / self.scale);
         let peek = self.is_peek(h);
         let side = self.settings.layout == Layout::Side && ((h == self.main && cx < self.page.x) || peek);
@@ -183,16 +200,20 @@ impl App {
                     win::set_timer(self.main, T_CARD, if soon { 120 } else { 500 });
                 }
             }
+            let gap = |h: Option<(HWND, Act)>| matches!(h, Some((_, Act::Divider)));
+            if gap(now) != gap(self.hover) {
+                win::invalidate(self.main, Some(self.divider_px()));
+            }
             self.hover = now;
             self.hot_tabs = hot;
-            if h == self.stage.hwnd {
+            if self.is_stage(h) {
                 win::invalidate(h, None);
             }
             self.redraw();
         }
         // Resting on the folded column opens it.
         let icons = self.settings.layout == Layout::Side && self.settings.sidebar() == Sidebar::Icons;
-        if h == self.main && icons && self.peek.is_none() && cx < chrome::FOLDED && cy > 92.0 && now != Some((h, Act::Edge)) {
+        if h == self.main && icons && self.peek.is_none() && cx < chrome::FOLDED && cy > 40.0 && now != Some((h, Act::Edge)) {
             win::set_timer(self.main, T_PEEK, 180);
         }
     }
@@ -211,6 +232,10 @@ impl App {
             (Act::Edge, _) => {
                 // Once per frame is enough; the mouse reports far more often.
                 self.edge_to = Some(cx - p.grab.0);
+                self.kick();
+            }
+            (Act::Divider, _) => {
+                self.divider_to = Some(cx - p.grab.0);
                 self.kick();
             }
             (Act::Tab(id), true) => {
@@ -252,7 +277,15 @@ impl App {
 
     /// A double click on the sidebar's edge gives it back its usual width.
     fn reset_edge(&mut self, h: HWND, x: i32, y: i32) -> bool {
-        let on = self.under(h, x, y).is_none() && self.on_edge(h, x);
+        let free = self.under(h, x, y).is_none();
+        if let (true, true, Some(s)) = (free, self.on_divider(h, x), &mut self.split) {
+            s.ratio = 0.5;
+            s.at.go(0.5);
+            self.place_page(true);
+            self.kick();
+            return true;
+        }
+        let on = free && self.on_edge(h, x);
         if on {
             self.settings.sidebar_width = SIDEBAR_WIDTH;
             self.settings.sidebar_folded &= self.is_peek(h);
@@ -270,13 +303,19 @@ impl App {
         if self.pointer.is_some_and(|p| p.0 == h) {
             self.pointer = None;
         }
+        if h == self.main {
+            self.strip_hover(false);
+        }
         if self.hover.is_none_or(|x| x.0 == h) {
+            if matches!(self.hover, Some((_, Act::Divider))) {
+                win::invalidate(self.main, Some(self.divider_px()));
+            }
             self.hover = None;
             self.hot_tabs = false;
             self.hot_side = false;
             self.held = None;
             self.hide_card();
-            if h == self.stage.hwnd {
+            if self.is_stage(h) {
                 win::invalidate(h, None);
             }
             self.redraw();
@@ -295,15 +334,16 @@ impl App {
             let main = self.main;
             later(move || win::set_foreground(main));
         }
-        let Some(act) = self.under(h, x, y).or_else(|| self.on_edge(h, x).then_some(Act::Edge)) else {
+        // The other one of two pages, while a stage covers it.
+        if let Some(id) = self.stages.iter().position(|s| s.hwnd == h).and_then(|i| self.shown().get(i).copied()) {
+            self.page_focused(id);
+        }
+        let Some(act) = self.under(h, x, y).or_else(|| self.grabbable(h, x)) else {
             // An empty spot on the peeking sidebar moves the window, like the caption does.
             let main = self.main;
             if self.is_peek(h) && cy < 36.0 {
-                later(move || {
-                    win::capture_mouse(None);
-                    win::send(main, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-                });
-            } else if self.editing {
+                later(move || super::drag_window(main, HTCAPTION));
+            } else if self.editing && !self.home {
                 self.end_edit();
             }
             return;
@@ -311,6 +351,7 @@ impl App {
         // Where on the thing it was grabbed, so dragging starts without a jump.
         let grab = match act {
             Act::Edge => (cx - self.shape_in(h).w, 0.0),
+            Act::Divider => (cx - self.page.x - self.page.w * self.split.as_ref().map_or(0.5, |s| s.ratio), 0.0),
             _ => self.nodes(h).iter().find(|n| n.act == act).map_or((0.0, 0.0), |n| (cx - n.rect.x, cy - n.rect.y)),
         };
         self.press = Some(Press { hwnd: h, act, x: cx, y: cy, grab, dragging: false });
@@ -334,6 +375,10 @@ impl App {
             Act::Edge => {
                 self.settings.save();
                 self.hover_at(h, x, y);
+            }
+            Act::Divider => {
+                self.hover_at(h, x, y);
+                win::invalidate(self.main, Some(self.divider_px()));
             }
             Act::CloseTab(id) if same => self.close_under_pointer(id),
             Act::Tab(_) if self.finder.is_none() => {}
@@ -370,7 +415,7 @@ impl App {
             delete_word(h);
             return true;
         }
-        if self.panel.as_ref().is_some_and(|p| p.hwnd == h) && self.panel_key(h, k, m) {
+        if [&self.panel, &self.exts].into_iter().flatten().any(|p| p.hwnd == h) && self.panel_key(h, k, m) {
             return true;
         }
         if k == VK_ESCAPE && (self.has_panel() || self.editing) {
@@ -401,7 +446,7 @@ impl App {
                 };
                 self.panel_focus = Some(list[i].0);
                 let r = list[i].1;
-                if let Some(p) = &mut self.panel {
+                if let Some(p) = self.panel.as_mut().filter(|p| p.hwnd == h) {
                     // Bring it into view, below the panel's heading.
                     let room = p.rect.h;
                     if r.bottom() > room - 8.0 {
@@ -447,26 +492,39 @@ impl App {
     // ---- the address field ----
 
     pub fn start_edit(&mut self) {
+        self.start_edit_in(true);
+    }
+    /// An empty tab has its field in the middle of the page (`middle`), all others in the frame.
+    pub fn start_edit_in(&mut self, middle: bool) {
         if self.fullscreen {
             return;
         }
         self.close_panel();
         self.close_finder();
+        self.close_exts();
         self.hide_card();
-        self.open_peek();
-        let url = self.tabs.current().map(|t| t.url().to_string()).unwrap_or_default();
-        self.typed.clone_from(&url);
-        self.completions.clear();
+        let blank = self.tabs.current().is_none_or(|t| t.blank());
+        self.home = middle && blank;
+        if !self.home {
+            self.open_peek();
+        }
+        let url = self.tabs.current().map(|t| if blank { t.draft.clone() } else { t.url().to_string() }).unwrap_or_default();
         let first = !std::mem::replace(&mut self.editing, true);
+        if first {
+            self.typed.clone_from(&url);
+            self.completions.clear();
+        }
+        self.redraw_stages();
         let e = self.edit;
         if first {
             later(move || win::set_text(e, &url));
         }
         self.place_edit();
-        later(move || {
+        super::when_ready(move || {
             win::focus(e);
-            // Backwards, so a long address shows its beginning.
-            win::select(e, win::text(e).encode_utf16().count() as i32, 0);
+            // Backwards, so a long address shows its beginning. What was typed is carried on with.
+            let end = win::text(e).encode_utf16().count() as i32;
+            win::select(e, end, if blank { end } else { 0 });
         });
         self.redraw();
     }
@@ -474,15 +532,27 @@ impl App {
     pub fn end_edit(&mut self) {
         if std::mem::replace(&mut self.editing, false) {
             self.completions.clear();
+            let typed = std::mem::take(&mut self.typed);
+            let id = self.tabs.active;
+            if let Some(t) = self.tabs.get_mut(id).filter(|t| t.blank()) {
+                t.draft = typed;
+            }
             self.place_edit();
+            self.home = false;
+            self.redraw_stages();
             self.redraw();
+        }
+    }
+    fn redraw_stages(&self) {
+        for s in self.stages.iter().filter(|s| s.visible && s.home) {
+            win::invalidate(s.hwnd, None);
         }
     }
 
     /// The EDIT lost the focus: a click elsewhere, or another window.
     pub fn edit_left(&mut self) {
         // A blank tab keeps its field open; there's nothing else to look at.
-        if self.editing && self.tabs.current().is_some_and(|t| !t.blank()) {
+        if self.editing && !self.home {
             self.end_edit();
         }
     }
@@ -490,6 +560,13 @@ impl App {
     fn field_key(&mut self, k: VIRTUAL_KEY, m: Mods) -> bool {
         match k {
             VK_RETURN => self.commit_edit(&win::text(self.edit)),
+            // The field has one line; several addresses at once become several tabs.
+            VK_V if m.ctrl && !m.shift && !m.alt => {
+                let Some(list) = win::clipboard(self.main).and_then(|t| super::input::many(&t)) else { return false };
+                let here = self.tabs.current().is_some_and(|t| t.blank());
+                self.end_edit();
+                self.open_many(&list, here);
+            }
             VK_ESCAPE => self.action(Action::Escape),
             VK_DOWN | VK_UP if !self.completions.is_empty() => {
                 let n = self.completions.len();
@@ -506,6 +583,11 @@ impl App {
     }
 
     pub fn commit_edit(&mut self, text: &str) {
+        if let Some(list) = super::input::many(text) {
+            self.end_edit();
+            self.close_peek();
+            return self.open_many(&list, true);
+        }
         let Some(url) = super::input::to_url(text, &self.settings.search) else { return };
         self.end_edit();
         self.close_peek();

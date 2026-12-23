@@ -11,8 +11,24 @@ pub fn snapshot(id: u64) -> PathBuf {
 pub fn favicon(id: u64) -> PathBuf {
     snapshots_dir().join(format!("{id}.png"))
 }
+/// The page's session storage, encrypted. Sites keep sign-ins of one tab in there.
+pub fn session_storage(id: u64) -> PathBuf {
+    snapshots_dir().join(format!("{id}.tab"))
+}
+/// Keeps what the page said its session storage holds; nothing means there's nothing to keep.
+pub fn keep_session(id: u64, json: Option<&str>) {
+    let to = session_storage(id);
+    match json.filter(|j| j.starts_with('[')).and_then(|j| crate::ui::win::protect(j.as_bytes(), true)) {
+        Some(d) => _ = std::fs::write(to, d),
+        None => _ = std::fs::remove_file(to),
+    }
+}
+pub fn kept_session(id: u64) -> Option<String> {
+    String::from_utf8(crate::ui::win::protect(&std::fs::read(session_storage(id)).ok()?, false)?).ok()
+}
 
 pub fn remove(id: u64) {
+    let _ = std::fs::remove_file(session_storage(id));
     let _ = std::fs::remove_file(snapshot(id));
     let _ = std::fs::remove_file(favicon(id));
 }
