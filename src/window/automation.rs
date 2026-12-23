@@ -1,0 +1,213 @@
+//! Test commands, only accepted with `--automation`. A script sends them over WM_COPYDATA and
+//! reads the state back from a file, so checks run without touching the user's mouse or focus.
+
+use super::app::App;
+use super::keys::Action;
+use super::{later, post, Event};
+use crate::app_info;
+use crate::block;
+use crate::storage::settings::{Sidebar, ThemeChoice, UnloadAfter};
+use crate::ui::anim::STILL;
+use crate::ui::{win, Act, Section};
+use serde_json::json;
+use std::sync::atomic::Ordering::Relaxed;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+impl App {
+    pub fn command(&mut self, line: &str) {
+        let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let num = || rest.split(' ').filter_map(|s| s.parse::<i64>().ok()).collect::<Vec<_>>();
+        let id = |i: usize| self.tabs.list.get(i).map_or(0, |t| t.id);
+        let first = num().first().map(|n| id(*n as usize));
+        match cmd {
+            "newtab" => self.new_tab((!rest.is_empty()).then_some(rest), None, true),
+            "bgtab" => self.new_tab(Some(rest), None, false),
+            "go" => self.navigate(rest),
+            "type" => {
+                self.start_edit();
+                self.commit_edit(rest);
+            }
+            "select" => first.into_iter().for_each(|i| self.activate(i)),
+            "close" => first.into_iter().for_each(|i| self.close_tab(i)),
+            "keepalive" => first.into_iter().for_each(|i| self.toggle_keep_alive(i)),
+            "unload" => first.into_iter().for_each(|i| self.unload_now(i)),
+            "pin" => first.into_iter().for_each(|i| self.menu_chosen(i, 4)),
+            "act" => {
+                let a = match rest {
+                    "layout" => Action::ToggleLayout,
+                    "sidebar" => Action::ToggleSidebar,
+                    "lite" => Action::ToggleLite,
+                    "debug" => Action::DebugOverlay,
+                    "finder" => Action::Finder,
+                    "back" => Action::Back,
+                    "forward" => Action::Forward,
+                    "reload" => Action::Reload,
+                    "reopen" => Action::ReopenTab,
+                    "escape" => Action::Escape,
+                    "field" => Action::FocusField,
+                    _ => return,
+                };
+                self.action(a);
+            }
+            "allow" => self.toggle_allow(),
+            "revive" => self.act(Act::Revive, self.stage.hwnd),
+            "panel" => self.open_panel(match rest {
+                "history" => Section::History,
+                "downloads" => Section::Downloads,
+                "extensions" => Section::Extensions,
+                _ => Section::Settings,
+            }),
+            "peek" => self.open_peek(),
+            "restoretabs" => self.act(Act::RestoreTabs(rest == "on"), self.main),
+            "update" => self.act(Act::Update, self.main),
+            "exttoggle" => num().first().into_iter().for_each(|i| self.act(Act::ExtToggle(*i as u8), self.main)),
+            "extremove" => num().first().into_iter().for_each(|i| self.act(Act::ExtRemove(*i as u8), self.main)),
+            "budget" => {
+                self.settings.budget_mb = rest.parse().ok();
+                self.settings.save();
+                self.enforce_budget();
+            }
+            "unloadafter" => {
+                let i = UnloadAfter::CHOICES.iter().position(|c| c.1 == rest);
+                i.into_iter().for_each(|i| self.act(Act::Unload(i as u8), self.main));
+            }
+            "blocker" => block::rules(|r| r.off = rest == "off"),
+            "size" => {
+                if let [w, h] = num()[..] {
+                    let main = self.main;
+                    let r = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+                    later(move || win::set_pos(main, None, r, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+                }
+            }
+            // The pointer, in window units, as far as Wisp is concerned. "off" lets go of it.
+            "cursor" => {
+                let at = match num()[..] {
+                    [x, y] => {
+                        let p = win::to_screen(self.main, (x as f32 * self.scale) as i32, (y as f32 * self.scale) as i32);
+                        Some((p.x, p.y))
+                    }
+                    _ => None,
+                };
+                *win::TEST_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = at;
+            }
+            "sidebar" => self.set_sidebar(match rest {
+                "icons" => Sidebar::Icons,
+                "hidden" => Sidebar::Hidden,
+                _ => Sidebar::Full,
+            }),
+            "colours" => self.act(
+                Act::Theme(match rest {
+                    "light" => ThemeChoice::Light,
+                    "dark" => ThemeChoice::Dark,
+                    _ => ThemeChoice::System,
+                }),
+                self.main,
+            ),
+            // Stops the clock, so that `step` can look at a movement in slices of time.
+            "clock" => {
+                self.manual = rest == "stop";
+                if self.manual {
+                    win::clock_stop();
+                } else {
+                    self.kick();
+                }
+            }
+            "step" => {
+                self.advance(rest.parse::<f32>().unwrap_or(16.0) / 1000.0);
+            }
+            "layers" => {
+                let mut list = Vec::new();
+                for (i, (v, px)) in self.layers().into_iter().enumerate() {
+                    let _ = std::fs::write(format!("{rest}.{i}"), px);
+                    list.push(v);
+                }
+                let _ = std::fs::write(rest, serde_json::Value::from(list).to_string());
+            }
+            "still" => STILL.store(rest == "on", Relaxed),
+            "frames" => self.frames = Default::default(),
+            "hover" => {
+                if let [x, y] = num()[..] {
+                    let s = self.scale;
+                    let h = self.peek.as_ref().map_or(self.main, |p| p.hwnd);
+                    self.hover_at(h, (x as f32 * s) as i32, (y as f32 * s) as i32);
+                }
+            }
+            "peak" => self.peak_mb = 0,
+            "theme" => {
+                win::TEST_THEME.store(if rest == "dark" { 2 } else { 1 }, Relaxed);
+                self.retheme();
+            }
+            "dpi" => {
+                win::TEST_DPI.store(rest.parse().unwrap_or(0), Relaxed);
+                self.rescaled();
+            }
+            "script" => {
+                self.script_result = None;
+                if let Some(v) = self.tabs.current().and_then(|t| t.view.clone()) {
+                    let js = rest.to_string();
+                    later(move || v.script(&js, |r| post(Event::Script(r.unwrap_or_default()))));
+                }
+            }
+            "cdp" => {
+                let (method, args) = rest.split_once(' ').unwrap_or((rest, "{}"));
+                if let Some(v) = self.tabs.current().and_then(|t| t.view.clone()) {
+                    let (method, args) = (method.to_string(), args.to_string());
+                    later(move || v.cdp(&method, &args));
+                }
+            }
+            "dump" => self.dump(rest),
+            "quit" => self.begin_exit(),
+            _ => app_info::log(&format!("unknown command {cmd}")),
+        }
+    }
+
+    fn dump(&self, path: &str) {
+        let tabs: Vec<_> = self
+            .tabs
+            .list
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id, "url": t.url(), "title": t.name(), "state": t.state.label(), "internal": format!("{:?}", t.state),
+                    "says": crate::ui::chrome::describe(self, t), "gen": t.gen, "view": t.view.is_some(), "suspended": t.suspended,
+                    "audio": t.audio, "keep": t.keep_alive, "lite": t.lite, "blocked": t.blocked, "busy": t.busy, "memory": t.memory,
+                    "y": t.page.y, "fields": t.page.fields.len(), "snapshot": t.snap_url, "active": t.id == self.tabs.active,
+                    "history": t.nav.entries.iter().map(|e| &e.url).collect::<Vec<_>>(), "at": t.nav.index, "pinned": t.pinned,
+                    "icon": t.icon.is_some(), "capturing": t.capture.is_some(), "post": t.nav.current().is_some_and(|e| e.post),
+                })
+            })
+            .collect();
+        let nodes = |h: HWND| -> Vec<_> {
+            self.nodes(h)
+                .iter()
+                .map(|n| json!({"act": format!("{:?}", n.act), "name": n.name, "selected": n.selected, "r": [n.rect.x, n.rect.y, n.rect.w, n.rect.h]}))
+                .collect()
+        };
+        let p = self.page_px();
+        let page = [p.left, p.top, p.right, p.bottom];
+        let v = json!({
+            "tabs": tabs,
+            "total_mb": self.sample.total_mb(), "own_mb": self.sample.own_kb as f64 / 1024.0, "peak_mb": self.peak_mb,
+            "processes": self.sample.web.iter().map(|p| json!({"pid": p.info.pid, "kind": p.info.kind, "mb": p.kb as f64 / 1024.0, "pages": self.tabs.list.iter().filter(|t| t.view.is_some() && t.frame.is_some_and(|f| p.info.frames.contains(&f))).map(|t| t.id).collect::<Vec<_>>(), "frames": p.info.frames.len()})).collect::<Vec<_>>(),
+            "budget": self.settings.budget_mb, "layout": self.settings.layout, "folded": self.settings.sidebar_folded,
+            "unload_after": self.settings.unload_after, "switch_ms": self.switch_ms, "controllers_made": self.controllers_made,
+            "stage": {"visible": self.stage.visible, "picture": self.stage.image.is_some(), "note": self.stage.note.as_ref().map(|n| &n.0)},
+            "script": self.script_result, "mica": self.mica, "scale": self.scale,
+            "update": self.update.says(), "version": app_info::VERSION, "restore_tabs": self.settings.restore_tabs, "panel_nodes": self.panel.as_ref().map(|p| nodes(p.hwnd)),
+            "nodes": nodes(self.main), "peek_nodes": self.peek.as_ref().map(|p| nodes(p.hwnd)),
+            "hidden": self.settings.sidebar_hidden, "sidebar_width": self.settings.sidebar_width, "theme": self.settings.theme,
+            "peek": self.peek.is_some(), "edge": self.edge.0 as usize, "moving": self.is_moving(), "dark": self.theme.dark,
+            "windows": self.windows(), "page": page, "scroll": self.scroll.x,
+            "frames": {
+                "count": self.frames.count, "avg_ms": self.frames.paint_ms / f64::from(self.frames.count.max(1)),
+                "worst_ms": self.frames.worst_ms, "gaps": self.frames.gaps,
+            },
+            "extensions": self.extensions.iter().map(|e| json!([e.name, e.id, e.error])).collect::<Vec<_>>(),
+        });
+        let tmp = format!("{path}.tmp");
+        if std::fs::write(&tmp, v.to_string()).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
+}

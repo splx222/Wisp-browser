@@ -1,0 +1,27 @@
+# Pushing a tag such as v0.3.0 builds Wisp, tests it and publishes wisp.exe as a release.
+# "Check for updates" in Wisp looks at the newest release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must match the version in Cargo.toml
+        shell: bash
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A draft first, so nobody sees a release without its file.
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Wisp ${GITHUB_REF_NAME#v}" --generate-notes target/release/wisp.exe
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
