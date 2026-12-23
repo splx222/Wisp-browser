@@ -162,7 +162,7 @@ impl App {
         match r {
             Ok(folder) => {
                 self.settings.extensions.remove(&folder);
-                self.settings.save();
+                self.save_settings();
                 if !self.read_extension(&folder) {
                     return self.note("That isn't an extension Wisp can open.", "");
                 }
@@ -382,7 +382,7 @@ impl App {
             return;
         }
         let Some(v) = self.any_view() else { return };
-        self.signing_off = self.exiting;
+        self.signing_off = self.exiting && !self.gone;
         later(move || {
             v.ask("Storage.getCookies", "{}", |json| {
                 signins::keep(&json);
@@ -488,7 +488,7 @@ impl App {
         let ready = matches!(self.update, Update::Ready(_));
         if !self.update.busy() && std::mem::take(&mut self.upgrading) {
             // Not in the middle of a song or a download; then the arrow waits for another click.
-            let quiet = !self.tabs.list.iter().any(|t| t.audio || t.view.as_ref().is_some_and(|v| v.shared.downloading()));
+            let quiet = self.noisy_at == 0 || self.seconds > self.noisy_at + 2;
             if ready && quiet {
                 return self.update_clicked();
             }
@@ -497,13 +497,19 @@ impl App {
                 self.note("The update didn't work", &why);
             }
         }
-        self.place_edit();
-        self.redraw();
+        // The arrow, in every window.
+        later(|| {
+            super::each(|a| {
+                a.place_edit();
+                a.redraw();
+            });
+        });
     }
 
     // ---- every second ----
 
-    pub fn tidy_extras(&mut self) {
+    /// `lead`: this window also does what's needed only once.
+    pub fn tidy_extras(&mut self, lead: bool) {
         if self.ask.is_some() && self.seconds > self.ask_until {
             self.close_ask();
         }
@@ -520,10 +526,10 @@ impl App {
         if self.line.is_some() && !self.quiet() && !win::pointer_is_ours(self.main) {
             self.strip_hover(false);
         }
-        if self.seconds == 12 || self.seconds.is_multiple_of(86_400) {
+        if lead && (self.seconds == 12 || self.seconds.is_multiple_of(86_400)) {
             self.look_for_update();
         }
-        if self.seconds.is_multiple_of(60) {
+        if lead && self.seconds.is_multiple_of(60) {
             self.save_signins();
         }
     }

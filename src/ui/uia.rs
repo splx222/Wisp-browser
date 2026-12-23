@@ -4,7 +4,7 @@
 #![allow(non_upper_case_globals)] // the constants are Microsoft's
 
 use super::{Act, Node, Role};
-use crate::window::with_app;
+use crate::window::{at_window, with_app};
 use windows::core::{implement, IUnknown, Interface, Result, BOOL, BSTR};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
@@ -34,10 +34,10 @@ pub fn announce(h: HWND, act: Act) {
 }
 
 fn nodes(h: HWND) -> Vec<Node> {
-    with_app(|a| a.nodes(h).to_vec()).unwrap_or_default()
+    at_window(h, || with_app(|a| a.nodes(h).to_vec())).unwrap_or_default()
 }
 fn press(h: HWND, act: Act) {
-    with_app(|a| a.act(act, h));
+    at_window(h, || with_app(|a| a.act(act, h)));
 }
 /// "No such thing", which UI Automation expects as success with a null result.
 fn none<T>() -> Result<T> {

@@ -59,7 +59,7 @@ def start(name, tabs=3, side=True, size="1100 700"):
 
 
 def still(a, secs=4):
-    a.wait(lambda: not a.state()["moving"], secs, .02)
+    return a.wait(lambda: not a.state()["moving"], secs, .02)
 
 
 def check_peek():
@@ -162,7 +162,7 @@ def check_rapid():
         if "Debug" in a.state()["windows"]: a.do("act debug")
         if a.state()["layout"] != "side": a.do("act layout")
         still(a, 6); time.sleep(.5); s = a.state()
-        say("nothing left over after rapid changes", not s["windows"] and s["page"][0] == round(s["sidebar_width"] * s["scale"]) + 1 and not s["moving"], f"{n} commands; popups {s['windows']}, page {s['page']}")
+        say("nothing left over after rapid changes", not s["windows"] and s["page"][0] == round(s["sidebar_width"] * s["scale"]) + 1 and not s["moving"], f"{n} commands; popups {s['windows']}, page {s['page']}, moving {s['moving']}")
         a.picture(OUT / "rapid.png")
 
 
@@ -177,6 +177,11 @@ def check_smooth():
             f = a.state()["frames"]; g = sorted(f["gaps"]) or [0]; late = sum(x > 25 for x in g)
             print(f"      {name:17} {took:4.0f} ms, first response {call:4.1f} ms; {len(g):3} frames, {statistics.median(g):.1f} ms apart, 95 % within {g[int(len(g) * .95)]:.1f}, worst {g[-1]:.1f}; painting {f['avg_ms']:.1f} ms, worst {f['worst_ms']:.1f}", flush=True)
             if late > 1 or statistics.median(g) > 17 or took > 900: bad.append(name)
+        tab = 2; a.do("sidebar full"); time.sleep(1); a.do("frames")
+        for i in range(60): a.do(f"drag {tab} {200 + 10 * i} {200 + 3 * i}"); time.sleep(.008)
+        f = a.state()["frames"]; g = sorted(f["gaps"]) or [0]; a.do("act escape"); still(a)
+        print(f"      {'carry a tab':17} {len(g):3} frames, {statistics.median(g):.1f} ms apart, 95 % within {g[int(len(g) * .95)]:.1f}, worst {g[-1]:.1f}; painting {f['avg_ms']:.1f} ms, worst {f['worst_ms']:.1f}", flush=True)
+        if statistics.median(g) > 17 or sum(x > 25 for x in g) > 2: bad.append("carry a tab")
         say("every movement is even and short", not bad, f"uneven: {bad}" if bad else "")
         t = ctypes.c_ulonglong; h = k.OpenProcess(0x1000, False, a.p.pid); v = [t() for _ in range(4)]
         def cpu(): k.GetProcessTimes(ctypes.c_void_p(h), *[ctypes.byref(x) for x in v]); return (v[2].value + v[3].value) / 1e4
@@ -184,7 +189,7 @@ def check_smooth():
         for _ in range(10):
             c = cpu(); time.sleep(1); each.append(round(cpu() - c))
         # Single seconds may have some: a new memory figure or favicon glides in as well.
-        say("no work while nothing moves", statistics.median(each) == 0 and not a.state()["moving"], f"processor time in ten seconds one by one: {each} ms; own memory {a.state()['own_mb']:.1f} MB")
+        say("no work while nothing moves", statistics.median(each) == 0 and still(a, 2), f"processor time in ten seconds one by one: {each} ms; own memory {a.state()['own_mb']:.1f} MB")
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ pub fn message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_NCMOUSEMOVE => {
             let p = win::to_client(h, x, y);
             with_app(|a| {
+                a.hover_corner(h, p.x, p.y);
                 a.hover_at(h, p.x, p.y);
                 a.over_strip(h, p.x, p.y);
                 win::track_leave(h, true);
@@ -176,6 +177,13 @@ impl App {
         }
     }
 
+    /// Only for a pointer that really moves there, not for one that things move under.
+    pub fn hover_corner(&mut self, h: HWND, x: i32, y: i32) {
+        let p = win::to_screen(h, x, y);
+        let p = win::to_client(self.main, p.x, p.y);
+        self.near_corner(p.x as f32 / self.scale, p.y as f32 / self.scale);
+    }
+
     pub fn hover_at(&mut self, h: HWND, x: i32, y: i32) {
         self.pointer = Some((h, x, y));
         let now = self.under(h, x, y).or_else(|| self.grabbable(h, x)).map(|a| (h, a));
@@ -223,9 +231,18 @@ impl App {
         if h == self.edge {
             return self.edge_touched();
         }
+        if self.press.is_none() {
+            self.hover_corner(h, x, y);
+        }
+        if h == self.corner {
+            return;
+        }
         let (cx, cy) = (x as f32 / self.scale, y as f32 / self.scale);
         self.pointer = Some((h, x, y));
         let Some(p) = &mut self.press else { return self.hover_at(h, x, y) };
+        if p.hwnd != h {
+            return;
+        }
         let moved = (cx - p.x).abs() + (cy - p.y).abs() > 6.0;
         p.dragging |= moved;
         match (p.act, p.dragging) {
@@ -240,14 +257,22 @@ impl App {
             }
             (Act::Tab(id), true) => {
                 let grab = p.grab;
-                self.hide_card();
-                self.drag = Some(Drag { id, grab, at: (cx, cy) });
-                self.drag_to_slot();
-                self.redraw();
-                self.kick();
+                self.drag_tab(id, grab, (cx, cy));
             }
             _ => {}
         }
+    }
+
+    /// Along its row a tab takes the place it's over; pulled out of it, it's carried away.
+    pub fn drag_tab(&mut self, id: u64, grab: (f32, f32), at: (f32, f32)) {
+        self.hide_card();
+        let out = self.drag.as_ref().and_then(|d| d.out);
+        self.drag = Some(Drag { id, grab, at, out });
+        if !self.carry() {
+            self.drag_to_slot();
+        }
+        self.redraw();
+        self.kick();
     }
 
     /// Gives the dragged tab the place it's over; the others make room.
@@ -260,8 +285,7 @@ impl App {
     /// Something else took the mouse, e.g. another program came to the front.
     fn capture_lost(&mut self, h: HWND) {
         if self.press.as_ref().is_some_and(|p| p.hwnd == h) {
-            self.press = None;
-            self.drag = None;
+            self.end_drag();
             self.redraw();
         }
     }
@@ -289,7 +313,7 @@ impl App {
         if on {
             self.settings.sidebar_width = SIDEBAR_WIDTH;
             self.settings.sidebar_folded &= self.is_peek(h);
-            self.settings.save();
+            self.save_settings();
             self.layout();
         }
         on
@@ -339,9 +363,11 @@ impl App {
             self.page_focused(id);
         }
         let Some(act) = self.under(h, x, y).or_else(|| self.grabbable(h, x)) else {
-            // An empty spot on the peeking sidebar moves the window, like the caption does.
+            // An empty spot at the top of the peeking sidebar or a panel moves the window, like the
+            // caption does.
             let main = self.main;
-            if self.is_peek(h) && cy < 36.0 {
+            let top = self.panel_tops() && self.panel.as_ref().is_some_and(|p| p.hwnd == h);
+            if (self.is_peek(h) && cy < 36.0) || (top && cy < chrome::GRIP) {
                 later(move || super::drag_window(main, HTCAPTION));
             } else if self.editing && !self.home {
                 self.end_edit();
@@ -354,7 +380,7 @@ impl App {
             Act::Divider => (cx - self.page.x - self.page.w * self.split.as_ref().map_or(0.5, |s| s.ratio), 0.0),
             _ => self.nodes(h).iter().find(|n| n.act == act).map_or((0.0, 0.0), |n| (cx - n.rect.x, cy - n.rect.y)),
         };
-        self.press = Some(Press { hwnd: h, act, x: cx, y: cy, grab, dragging: false });
+        self.press = Some(Press { hwnd: h, act, x: cx, y: cy, grab, dragging: false, was: self.tabs.active });
         later(move || win::capture_mouse(Some(h)));
         // Tabs switch on press, like in every browser; everything else acts on release.
         if let (Act::Tab(id), false) = (act, self.finder.is_some()) {
@@ -365,7 +391,7 @@ impl App {
     fn released(&mut self, h: HWND, x: i32, y: i32) {
         later(|| win::capture_mouse(None));
         let Some(p) = self.press.take() else { return };
-        if self.drag.take().is_some() {
+        if self.drop_carried() || self.drag.take().is_some() {
             // It glides from the pointer into its place.
             self.redraw();
             self.kick();
@@ -373,7 +399,7 @@ impl App {
         let same = p.hwnd == h && self.under(h, x, y) == Some(p.act);
         match p.act {
             Act::Edge => {
-                self.settings.save();
+                self.save_settings();
                 self.hover_at(h, x, y);
             }
             Act::Divider => {
@@ -418,7 +444,7 @@ impl App {
         if [&self.panel, &self.exts].into_iter().flatten().any(|p| p.hwnd == h) && self.panel_key(h, k, m) {
             return true;
         }
-        if k == VK_ESCAPE && (self.has_panel() || self.editing) {
+        if k == VK_ESCAPE && (self.drag.is_some() || self.has_panel() || self.editing) {
             self.action(Action::Escape);
             return true;
         }

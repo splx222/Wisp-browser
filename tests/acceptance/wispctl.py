@@ -120,6 +120,12 @@ class Wisp:
         """The whole window with everything that floats over it."""
         im = shot(self.h).convert("RGB")
         r = w.RECT(); u.GetWindowRect(self.h, ctypes.byref(r))
+        # The tint of the half a tab would open in: one colour with one opacity, no picture.
+        for h in self.windows("WispPopup"):
+            a, f = ctypes.c_ubyte(), w.DWORD()
+            if u.GetLayeredWindowAttributes(h, None, ctypes.byref(a), ctypes.byref(f)) and f.value & 2 and a.value > 8:
+                g = shot(h); u.GetWindowRect(h, ctypes.byref(q := w.RECT())); box = (q.left - r.left, q.top - r.top)
+                im.paste(Image.blend(im.crop((*box, box[0] + g.width, box[1] + g.height)), g, a.value / 255), box)
         for v, p in self.layers():
             box = (v["at"][0] - r.left, v["at"][1] - r.top)
             under = im.crop((*box, box[0] + p.width, box[1] + p.height))

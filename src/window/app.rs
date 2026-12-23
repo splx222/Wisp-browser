@@ -4,6 +4,7 @@
 use super::keys::Action;
 use super::extras::Asked;
 use super::split::Split;
+use super::many::{self, Glow};
 use super::{later, post, when_ready, with_app, Event, POPUP, WM_FRAME};
 use crate::app_info;
 use crate::block;
@@ -11,7 +12,7 @@ use crate::ext::{self, Extension};
 use crate::budget::{self, policy, Sample};
 use crate::ghost::cache;
 use crate::storage::history::History;
-use crate::storage::session::Session;
+use crate::storage::session::{Place, Session};
 use crate::update::Update;
 use crate::storage::settings::{ThemeChoice, Layout, Settings, Sidebar, UnloadAfter, MIN_BUDGET, SEARCH, SIDEBAR};
 use crate::tabs::state::State;
@@ -41,12 +42,15 @@ pub const T_BUDGET: usize = 6;
 pub const T_CARD: usize = 7;
 pub const T_PEEK: usize = 8;
 pub const T_WATCH: usize = 9;
+pub const T_CORNER: usize = 13;
 const T_EDIT: usize = 20;
 pub const T_EXIT: usize = 11;
 pub const T_READY: usize = 12;
 
 /// How close to the window's left edge the pointer calls the hidden sidebar.
 const EDGE: f32 = 6.0;
+/// How close to its top, at the right end, it calls the window's buttons.
+const CORNER: f32 = 8.0;
 /// How quickly the backdrop is covered while the theme changes.
 const COVER: f32 = 4.0;
 /// How long the pointer may be away before the peeking sidebar goes back.
@@ -65,10 +69,12 @@ pub enum Kind {
     Ask,
     /// The faint line under the strip that moves the window.
     Line,
+    /// A tab under the pointer, outside its row.
+    Carry,
 }
 
 impl Kind {
-    const ALL: [Kind; 8] = [Kind::Panel, Kind::Finder, Kind::Card, Kind::Debug, Kind::Peek, Kind::Exts, Kind::Ask, Kind::Line];
+    const ALL: [Kind; 9] = [Kind::Panel, Kind::Finder, Kind::Card, Kind::Debug, Kind::Peek, Kind::Exts, Kind::Ask, Kind::Line, Kind::Carry];
 }
 
 /// One of the owned windows over the page. Each is a picture with its own transparency, so sliding
@@ -104,6 +110,8 @@ pub struct Press {
     /// Where inside the thing it was pressed.
     pub grab: (f32, f32),
     pub dragging: bool,
+    /// The tab that was visible before.
+    pub was: u64,
 }
 
 /// Paint times and gaps between frames, for the checks.
@@ -117,7 +125,8 @@ pub struct Frames {
 
 pub struct App {
     pub main: HWND,
-    pub gfx: Gfx,
+    /// One for all windows.
+    pub gfx: Rc<Gfx>,
     /// The colours now; between two themes while they change.
     pub theme: Theme,
     themes: (Theme, Theme),
@@ -199,6 +208,13 @@ pub struct App {
     fx_strip: Table,
     fx_side: Table,
     fx_buttons: Table,
+    /// How far the window's buttons are out. Beside the tabs they always are; over a page they
+    /// slide down while the pointer is in the corner.
+    caps: Spring,
+    caps_out: bool,
+    caps_away: Option<Instant>,
+    /// Notices the pointer in that corner, like `edge` does for the sidebar.
+    pub corner: HWND,
     fx_gap: Table,
     /// Where the sidebar's edge is being dragged to; applied once per frame.
     pub edge_to: Option<f32>,
@@ -270,6 +286,19 @@ pub struct App {
     pub switch_ms: f64,
     pub controllers_made: u32,
     pub exiting: bool,
+    /// Its pages gave what's needed before Wisp ends.
+    pub ready: bool,
+    /// The window is on its way out.
+    pub gone: bool,
+    /// The layout it was arranged for last; another window may have changed it.
+    pub laid: (Layout, bool, bool, i32),
+    /// The last second in which a tab of any window played or downloaded something.
+    pub noisy_at: u64,
+    /// This window wants frames.
+    moving: Cell<bool>,
+    /// The tab that's being carried out of its row, and the part of a page it would open in.
+    pub carry: Option<Pop>,
+    pub glow: Option<Glow>,
     /// Start again once everything is closed: an update was installed.
     pub restart: bool,
     pub update: Update,
@@ -284,6 +313,8 @@ impl Pop {
     fn new(kind: Kind, main: HWND) -> Pop {
         let extra = match kind {
             Kind::Card | Kind::Line => WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            // It may lie over another window.
+            Kind::Carry => WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
             Kind::Debug | Kind::Ask => WS_EX_NOACTIVATE,
             _ => WINDOW_EX_STYLE(0),
         };
@@ -308,12 +339,10 @@ impl Pop {
 }
 
 impl App {
-    pub fn new(class: &str) -> Option<App> {
-        let settings = Settings::load();
-        block::rules(|r| r.load(settings.lite_default));
-        let r = settings
-            .window
-            .map(|[left, top, right, bottom]| RECT { left, top, right, bottom })
+    /// A window without tabs yet. What all windows share is empty until it's handed over.
+    pub fn new(class: &str, gfx: Rc<Gfx>, settings: Settings, place: Option<Place>) -> Option<App> {
+        let r = place
+            .map(|([left, top, right, bottom], _)| RECT { left, top, right, bottom })
             .filter(|r| r.right - r.left >= 300 && r.bottom - r.top >= 200 && win::on_a_monitor(r))
             .unwrap_or(RECT { left: CW_USEDEFAULT, ..Default::default() });
         let main = win::create(class, app_info::NAME, WS_OVERLAPPEDWINDOW & !WS_SYSMENU | WS_CLIPCHILDREN, WS_EX_APPWINDOW, r, None);
@@ -322,12 +351,13 @@ impl App {
         }
         let theme = Theme::of(settings.theme);
         STILL.store(!win::animations_on(), Relaxed);
-        let edge = win::create(POPUP, "", WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, RECT::default(), Some(main));
+        let [edge, corner] = [0, 1].map(|_| win::create(POPUP, "", WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, RECT::default(), Some(main)));
         // As good as invisible, but not to the mouse.
-        win::set_alpha(edge, 1);
+        [edge, corner].into_iter().for_each(|h| win::set_alpha(h, 1));
+        let laid = (settings.layout, settings.sidebar_hidden, settings.sidebar_folded, settings.sidebar_width);
         Some(App {
             main,
-            gfx: Gfx::new().ok()?,
+            gfx,
             theme,
             themes: (theme, theme),
             theme_mix: Spring::part(1.0).speed(20.0),
@@ -335,10 +365,10 @@ impl App {
             scheme: None,
             mica: win::style_frame(main, theme.dark),
             scale: win::dpi(main) as f32 / 96.0,
-            maximized: settings.maximized,
-            runtime: crate::web::runtime_version().unwrap_or_default(),
+            maximized: place.is_some_and(|p| p.1),
+            runtime: String::new(),
             settings,
-            history: History::load(),
+            history: History::default(),
             tabs: TabList::default(),
             env: EnvState::None,
             sample: Sample::take(Vec::new()),
@@ -384,6 +414,10 @@ impl App {
             fx_strip: Table::default(),
             fx_side: Table::default(),
             fx_buttons: Table::default(),
+            caps: Spring::part(0.0).speed(24.0),
+            caps_out: false,
+            caps_away: None,
+            corner,
             fx_gap: Table::default(),
             edge_to: None,
             edge,
@@ -432,24 +466,44 @@ impl App {
             switch_ms: 0.0,
             controllers_made: 0,
             exiting: false,
+            ready: false,
+            gone: false,
+            laid,
+            noisy_at: 0,
+            moving: Cell::new(false),
+            carry: None,
+            glow: None,
             restart: false,
             update: Update::Idle,
             script_result: None,
         })
     }
 
-    /// Restores the session as ghosts, wakes only the last active tab, and shows the window.
-    pub fn start(&mut self) {
+    /// The first window: restores the session as ghosts and wakes only the last active tab.
+    pub fn start(&mut self, mut session: Session) {
         let opt = app_info::options();
-        self.make_font();
+        self.runtime = crate::web::runtime_version().unwrap_or_default();
+        self.history = History::load();
         self.find_extensions();
         if !self.settings.stay_signed {
             crate::storage::signins::forget();
         }
-        let mut session = Session::load();
-        if !self.settings.restore_tabs && !session.resume {
-            session = Session::default();
+        self.appear(true);
+        let more = std::mem::take(&mut session.more);
+        if opt.urls.is_empty() {
+            self.open_session(session);
+        } else {
+            self.read_session(session);
+            opt.urls.iter().for_each(|u| self.open_from_outside(u));
         }
+        later(move || {
+            many::open_saved(more);
+            many::trim_cache();
+        });
+    }
+
+    /// Puts the tabs of last time back, unloaded. Returns the one that was visible.
+    fn read_session(&mut self, session: Session) -> Option<u64> {
         for s in session.tabs {
             let id = s.id;
             let mut t = Tab::from_saved(s);
@@ -460,29 +514,35 @@ impl App {
             t.icon = std::fs::read(cache::favicon(id)).ok().and_then(|b| self.decode_icon(&b));
             self.tabs.list.push(t);
         }
-        cache::trim(&self.tabs.ids());
-        let last = self.tabs.list.get(session.active).map(|t| t.id);
         let at = |i: usize| self.tabs.list.get(i).map(|t| t.id);
-        self.split = session.split.and_then(|(a, b, r)| Some(Split::new(at(a)?, at(b).filter(|_| a != b)?, r.clamp(0.2, 0.8))));
+        let split = session.split.and_then(|(a, b, r)| Some(Split::new(at(a)?, at(b).filter(|_| a != b)?, r.clamp(0.2, 0.8))));
+        let last = at(session.active);
+        self.split = split;
+        last
+    }
+    pub fn open_session(&mut self, session: Session) {
+        match self.read_session(session) {
+            Some(id) => self.activate(id),
+            None => self.new_tab(None, None, true),
+        }
+    }
 
-        let (main, max) = (self.main, self.settings.maximized);
+    /// Shows the window for the first time.
+    pub fn appear(&mut self, front: bool) {
+        self.make_font();
+        let (main, max, quiet) = (self.main, self.maximized, app_info::options().automation);
         later(move || {
-            if opt.automation {
+            if quiet {
                 // Behind everything, without taking the focus.
                 win::show(main, SW_SHOWNOACTIVATE);
                 win::set_pos(main, Some(HWND_BOTTOM), RECT::default(), SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             } else {
-                win::show(main, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+                win::show(main, if max { SW_SHOWMAXIMIZED } else if front { SW_SHOWNORMAL } else { SW_SHOWNOACTIVATE });
             }
             // The first WM_NCCALCSIZE came before we could answer it our way.
             win::set_pos(main, None, RECT::default(), SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         });
         self.layout_now();
-        match (opt.urls.is_empty(), last) {
-            (true, Some(id)) => self.activate(id),
-            (true, None) => self.new_tab(None, None, true),
-            (false, _) => opt.urls.iter().for_each(|u| self.open_from_outside(u)),
-        }
         win::set_timer(self.main, T_SECOND, 1000);
     }
 
@@ -559,11 +619,14 @@ impl App {
                 self.fold.go(shape.fold);
             }
         }
+        self.caps_out &= shape.face == Face::Side && !self.fullscreen;
         self.strip.go(strip);
         self.side.go(side);
+        self.caps.go(if self.caps_out { 1.0 } else { strip });
         if at_once {
             self.strip.snap(strip);
             self.side.snap(side);
+            self.caps.snap(self.caps.to);
             self.fx_strip.snap.set(true);
             self.fx_side.snap.set(true);
         }
@@ -580,6 +643,7 @@ impl App {
         if self.is_still() {
             self.forget_hidden();
         }
+        self.laid = self.laid();
         self.place_page(true);
         self.place_popups();
         self.place_edit();
@@ -663,7 +727,7 @@ impl App {
         self.place_edit();
         self.redraw();
     }
-    fn tell_moved(&self) {
+    pub fn tell_moved(&self) {
         for v in self.shown().into_iter().filter_map(|id| self.tabs.get(id)?.view.clone()) {
             later(move || v.moved());
         }
@@ -748,13 +812,13 @@ impl App {
         let p = |v: f32| (v * self.scale).round() as i32;
         [RECT { left: p(x), top: 0, right: c.right, bottom: p(y) }, RECT { left: 0, top: 0, right: p(x), bottom: c.bottom }, self.buttons_px()]
     }
-    /// The window's buttons in pixels. Nothing in fullscreen.
+    /// The window's buttons in pixels, as far as they're out. Nothing in fullscreen.
     fn buttons_px(&self) -> RECT {
         if self.fullscreen {
             return RECT::default();
         }
         let r = chrome::buttons_rect(self.size().0).px(self.scale);
-        RECT { right: win::client(self.main).right, ..r }
+        RECT { right: win::client(self.main).right, bottom: (r.bottom as f32 * self.caps.x).round() as i32, ..r }
     }
 
     /// Repaints the frame and any open popup.
@@ -775,7 +839,7 @@ impl App {
         }
     }
     fn pops(&self) -> impl Iterator<Item = &Pop> {
-        [&self.panel, &self.finder, &self.card, &self.debug, &self.peek, &self.exts, &self.ask, &self.line].into_iter().flatten()
+        [&self.panel, &self.finder, &self.card, &self.debug, &self.peek, &self.exts, &self.ask, &self.line, &self.carry].into_iter().flatten()
     }
 
     // ---- movement ----
@@ -783,22 +847,28 @@ impl App {
     /// Keeps frames coming as long as something moves.
     pub fn kick(&self) {
         if !self.manual {
-            win::clock_start(self.main, WM_FRAME);
+            self.moving.set(true);
+            win::clock_start(super::main_window(), WM_FRAME);
         }
     }
 
-    /// One refresh of the screen.
-    pub fn frame(&mut self) {
+    /// One refresh of the screen. Returns whether the next one is needed.
+    pub fn frame(&mut self) -> bool {
+        if !self.moving.get() {
+            return false;
+        }
         let now = Instant::now();
         let gap = self.last_frame.replace(now).map(|t| (now - t).as_secs_f32());
         if let Some(g) = gap.filter(|_| self.frames.gaps.len() < 5000) {
             self.frames.gaps.push(g * 1000.0);
         }
         // After a hiccup things carry on from where they were rather than leaping ahead.
-        if !self.advance(gap.unwrap_or(0.007).min(0.034)) {
-            win::clock_stop();
+        let on = self.advance(gap.unwrap_or(0.007).min(0.034));
+        if !on {
+            self.moving.set(false);
             self.last_frame = None;
         }
+        on
     }
 
     /// Moves everything on by `dt` seconds. Returns false once there's nothing left to do.
@@ -826,11 +896,17 @@ impl App {
             }
             paint = true;
         }
+        if self.caps.step(dt) {
+            // The page makes room for just as much of them as is out.
+            self.place_page(false);
+            self.panel.iter().for_each(|p| p.dirty.set(true));
+            paint = true;
+        }
         if self.step_split(dt) {
             win::invalidate(self.main, Some(self.divider_px()));
             busy = true;
         }
-        if let Some(d) = self.drag.as_ref().filter(|_| self.press.as_ref().is_some_and(|p| p.dragging)) {
+        if let Some(d) = self.drag.as_ref().filter(|d| d.out.is_none() && self.press.as_ref().is_some_and(|p| p.dragging)) {
             let shape = self.shape();
             let pull = chrome::drag_pull(self, shape, d);
             let to = chrome::clamp_scroll(self, shape, self.scroll.to + pull * 700.0 * dt, None);
@@ -847,6 +923,7 @@ impl App {
             paint = true;
         }
         busy |= self.spin(dt, &mut paint);
+        busy |= self.step_glow(dt);
         busy |= self.step_stage(dt);
         busy |= self.step_pops(dt, paint);
         if paint {
@@ -982,6 +1059,7 @@ impl App {
             Kind::Exts => &mut self.exts,
             Kind::Ask => &mut self.ask,
             Kind::Line => &mut self.line,
+            Kind::Carry => &mut self.carry,
         }
     }
 
@@ -1000,7 +1078,14 @@ impl App {
         let mut end = p.content;
         let (kind, scroll) = (p.kind, p.scroll.x);
         let nodes = self.gfx.render(dib, (w, h), self.scale, Some(Col(0, 0.0)), &p.fx, |c| match kind {
-            Kind::Panel => end = panels::draw(self, c, self.section, scroll),
+            Kind::Panel => {
+                end = panels::draw(self, c, self.section, scroll);
+                // The window's buttons show and work through it.
+                if let Some(o) = self.hole(r) {
+                    let s = self.scale;
+                    c.erase(Rect::new(o.left as f32 / s, o.top as f32 / s, (o.right - o.left) as f32 / s, (o.bottom - o.top) as f32 / s));
+                }
+            }
             Kind::Finder => popups::draw_finder(self, c, &win::text(self.finder_edit), self.picked),
             Kind::Debug => popups::draw_debug(self, c),
             Kind::Card => {
@@ -1015,6 +1100,7 @@ impl App {
                 }
             }
             Kind::Line => popups::draw_line(c),
+            Kind::Carry => popups::draw_carry(self, c),
             Kind::Peek => {
                 c.peek = true;
                 // Rounded on the left like the window it sits in.
@@ -1060,7 +1146,7 @@ impl App {
             Some(i) => self.leaving.remove(i),
             None => Pop::new(kind, self.main),
         };
-        win::click_through(p.hwnd, matches!(kind, Kind::Card | Kind::Line));
+        win::click_through(p.hwnd, matches!(kind, Kind::Card | Kind::Line | Kind::Carry));
         p.show.go(1.0);
         p.dirty.set(true);
         self.kick();
@@ -1078,16 +1164,20 @@ impl App {
         self.page.w >= 560.0
     }
 
+    /// The panel goes up to the window's top, where the strip and the window's buttons are.
+    pub fn panel_tops(&self) -> bool {
+        self.panel_slides() && self.page.y < 1.0
+    }
+
     pub fn place_popups(&mut self) {
         let g = self.page_now();
         let panel = if self.panel_slides() {
-            // Below the window's buttons, so those stay in reach.
-            let y = g.y.max(chrome::buttons_rect(0.0).h);
-            Rect::new(g.right() - panels::WIDTH, y, panels::WIDTH, g.bottom() - y)
+            Rect::new(g.right() - panels::WIDTH, g.y, panels::WIDTH, g.h)
         } else {
             // Too narrow to slide in: a centred card.
             let w = panels::WIDTH.min(g.w - 16.0);
-            Rect::new(g.x + (g.w - w) / 2.0, g.y + 8.0, w, g.h - 16.0)
+            let y = g.y.max(chrome::BUTTON_H) + 8.0;
+            Rect::new(g.x + (g.w - w) / 2.0, y, w, g.bottom() - y - 8.0)
         };
         let w = popups::FINDER_W.min(g.w - 16.0);
         let finder = Rect::new(g.x + (g.w - w) / 2.0, g.y + 48.0, w, popups::finder_height(popups::FINDER_MAX));
@@ -1111,12 +1201,15 @@ impl App {
             }
             *self.pop_slot(i) = Some(p);
         }
-        // The strip that notices the pointer.
-        let on = self.settings.layout == Layout::Side && self.settings.sidebar_hidden && !self.fullscreen;
-        let r = Rect::new(0.0, 0.0, EDGE, self.size().1).px(self.scale);
+        // The strips that notice the pointer.
+        let side = self.settings.layout == Layout::Side && !self.fullscreen;
+        let (w, h) = self.size();
+        let corner = Rect { h: CORNER, ..chrome::buttons_rect(w) };
         let o = win::to_screen(self.main, 0, 0);
-        let (h, show) = (self.edge, if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
-        later(move || win::set_pos(h, None, RECT { left: o.x, top: o.y, right: o.x + r.right, bottom: o.y + r.bottom }, SWP_NOZORDER | SWP_NOACTIVATE | show));
+        for (win, on, r) in [(self.edge, side && self.settings.sidebar_hidden, Rect::new(0.0, 0.0, EDGE, h)), (self.corner, side && !self.caps_out, corner)] {
+            let (r, show) = (r.px(self.scale), if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
+            later(move || win::set_pos(win, None, RECT { left: o.x + r.left, top: o.y, right: o.x + r.right, bottom: o.y + r.bottom }, SWP_NOZORDER | SWP_NOACTIVATE | show));
+        }
     }
 
     /// Puts the EDIT control over the field's text.
@@ -1200,7 +1293,10 @@ impl App {
                 if buttons.right > buttons.left {
                     // Over the page there's always a solid ground, or its colours would show through.
                     let edge = (1.0 - y / chrome::TOP).clamp(0.0, 1.0);
-                    let mut own = self.gfx.draw(3, dc, h, buttons, back, &self.fx_buttons, |_| (), |c| chrome::window_buttons(self, c, edge));
+                    let mut own = self.gfx.draw(3, dc, h, buttons, back, &self.fx_buttons, |_| (), |c| {
+                        c.shift(0.0, (self.caps.x - 1.0) * chrome::BUTTON_H);
+                        chrome::window_buttons(self, c, edge);
+                    });
                     own.iter_mut().for_each(|n| n.rect.x += buttons.left as f32 / self.scale);
                     nodes.extend(own);
                 }
@@ -1238,7 +1334,9 @@ impl App {
                 }
             }
         } else {
-            win::paint(h, |_| ());
+            if !self.paint_glow(h) {
+                win::paint(h, |_| ());
+            }
         }
         for ms in PAINTED.with(|p| std::mem::take(&mut *p.borrow_mut())) {
             self.frames.count += 1;
@@ -1273,7 +1371,7 @@ impl App {
         self.panel.is_some() || self.finder.is_some() || self.exts.is_some()
     }
     pub fn is_card(&self, h: HWND) -> bool {
-        [&self.card, &self.line].into_iter().flatten().any(|p| p.hwnd == h)
+        [&self.card, &self.line, &self.carry].into_iter().flatten().any(|p| p.hwnd == h)
     }
     pub fn takes_focus(&self, h: HWND) -> bool {
         [&self.panel, &self.finder, &self.exts].into_iter().flatten().any(|p| p.hwnd == h)
@@ -1290,6 +1388,10 @@ impl App {
 
     pub fn activated(&mut self, on: bool) {
         if on {
+            // Edge's one tracking switch follows the page that's looked at.
+            if let Some(u) = self.tabs.current().filter(|t| !t.blank()).map(|t| t.url().to_string()) {
+                self.sync_tracking(&u);
+            }
             self.focus_page();
         } else {
             self.hide_card();
@@ -1507,6 +1609,41 @@ impl App {
         }
     }
 
+    // ---- the window's buttons ----
+
+    /// The pointer is at `x`, `y` of the main window: close to the top right corner the buttons
+    /// come down.
+    pub fn near_corner(&mut self, x: f32, y: f32) {
+        let b = chrome::buttons_rect(self.size().0);
+        if self.settings.layout == Layout::Side && !self.fullscreen && !self.caps_out && x >= b.x && x <= b.right() + 2.0 && (-4.0..CORNER).contains(&y) {
+            self.caps_out = true;
+            self.caps_away = None;
+            self.caps.go(1.0);
+            self.place_popups();
+            self.kick();
+            win::set_timer(self.main, T_CORNER, 40);
+        }
+    }
+    /// Sends them back once the pointer has been away for a moment.
+    fn watch_corner(&mut self) {
+        let c = win::cursor();
+        let c = win::to_client(self.main, c.x, c.y);
+        let b = chrome::buttons_rect(self.size().0).px(self.scale);
+        let room = (8.0 * self.scale) as i32;
+        let inside = c.x >= b.left - room && c.x < b.right + room && c.y >= -room && c.y < b.bottom + room;
+        if self.caps_out && (self.menu_open || (inside && win::pointer_is_ours(self.main))) {
+            self.caps_away = None;
+        } else if !self.caps_out || self.caps_away.get_or_insert_with(Instant::now).elapsed() >= GRACE {
+            win::kill_timer(self.main, T_CORNER);
+            self.caps_away = None;
+            if std::mem::take(&mut self.caps_out) {
+                self.caps.go(0.0);
+                self.place_popups();
+                self.kick();
+            }
+        }
+    }
+
     pub fn set_sidebar(&mut self, s: Sidebar) {
         let pinned = self.peek.is_some() && s == Sidebar::Full;
         let editing = self.editing && s != Sidebar::Hidden;
@@ -1516,7 +1653,7 @@ impl App {
         }
         self.hide_card();
         self.settings.set_sidebar(s);
-        self.settings.save();
+        self.save_settings();
         if s == Sidebar::Hidden {
             // Hidden by a click close to the edge: not back before the pointer has moved off.
             let p = win::cursor();
@@ -1613,6 +1750,7 @@ impl App {
         };
         match a {
             Action::NewTab => self.new_tab(None, None, true),
+            Action::NewWindow => later(many::open_empty),
             Action::CloseTab => self.close_tab(id),
             Action::ReopenTab => self.reopen_tab(),
             Action::NextTab => step(self, 1).into_iter().for_each(|i| self.activate(i)),
@@ -1662,7 +1800,12 @@ impl App {
             Action::Split => self.toggle_split(),
             Action::Settings => self.toggle_panel(Section::Settings),
             Action::Escape => {
-                if self.finder.is_some() {
+                if self.drag.is_some() {
+                    later(|| win::capture_mouse(None));
+                    self.end_drag();
+                    self.redraw();
+                    self.kick();
+                } else if self.finder.is_some() {
                     self.close_finder();
                 } else if self.exts.is_some() {
                     self.close_exts();
@@ -1695,7 +1838,7 @@ impl App {
         self.hide_card();
         self.held = None;
         self.settings.layout = l;
-        self.settings.save();
+        self.save_settings();
         self.scroll.snap(0.0);
         self.layout();
         self.show_active_tab();
@@ -1869,7 +2012,7 @@ impl App {
             Act::ExtRemove(i) => self.change_extension(i as usize, true),
         }
         if save {
-            self.settings.save();
+            self.save_settings();
         }
         self.redraw();
     }
@@ -1903,6 +2046,9 @@ impl App {
         } else if id != self.tabs.active {
             list.push(item(7, "Open beside this page", false, true));
         }
+        if self.tabs.list.len() > 1 {
+            list.push(item(9, "Move to a new window", false, true));
+        }
         list.push(item(5, "Close", false, true));
         self.open_menu(id, at, list);
     }
@@ -1924,6 +2070,7 @@ impl App {
         let item = |i, text: &str, enabled| MenuItem { id: i, text: text.into(), checked: false, enabled };
         let mut list = vec![
             item(10, "New tab\tCtrl+T", true),
+            item(21, "New window\tCtrl+N", true),
             item(11, "Reopen closed tab\tCtrl+Shift+T", !self.tabs.closed.is_empty()),
             item(12, if self.settings.layout == Layout::Top { "Tabs down the side\tCtrl+Shift+S" } else { "Tabs across the top\tCtrl+Shift+S" }, true),
             item(20, if self.split_shown().is_some() { "Back to one page\tCtrl+Shift+E" } else { "Split screen\tCtrl+Shift+E" }, true),
@@ -1936,7 +2083,7 @@ impl App {
             item(18, if matches!(self.update, Update::Ready(_)) { "Restart to update" } else { "Check for updates" }, !self.update.busy()),
         ];
         if self.settings.layout == Layout::Side {
-            list.insert(3, item(17, if self.settings.sidebar_hidden { "Show the sidebar\tCtrl+B" } else { "Hide the sidebar\tCtrl+B" }, true));
+            list.insert(4, item(17, if self.settings.sidebar_hidden { "Show the sidebar\tCtrl+B" } else { "Hide the sidebar\tCtrl+B" }, true));
         }
         self.open_menu(0, at, list);
     }
@@ -1958,6 +2105,8 @@ impl App {
                 host.into_iter().for_each(|h| self.keep_site(&h, !on));
             }
             7 => self.split_with(id),
+            9 => self.own_window(id),
+            21 => self.action(Action::NewWindow),
             8 => {
                 let keep = self.split.as_ref().map_or(id, |s| if self.is_shown(id) { self.tabs.active } else { s.left });
                 self.end_split(keep);
@@ -2014,11 +2163,12 @@ impl App {
                 self.peek_if_resting();
             }
             T_WATCH => self.watch_peek(),
+            T_CORNER => self.watch_corner(),
             T_EDIT => {
                 win::kill_timer(self.main, T_EDIT);
                 self.place_edit();
             }
-            T_EXIT => self.finish_exit(),
+            T_EXIT => self.exit_ready(),
             T_READY => {
                 win::kill_timer(self.main, T_READY);
                 // Everything is saved by then; don't stay behind for a process that hangs.
@@ -2031,14 +2181,21 @@ impl App {
     }
 
     fn second(&mut self) {
-        self.seconds += 1;
-        if self.seconds == 5 {
-            crate::update::tidy();
+        // One window counts for all.
+        let lead = super::main_window() == self.main;
+        if lead {
+            self.seconds += 1;
+            if self.seconds == 5 {
+                crate::update::tidy();
+            }
         }
         self.check_paused();
         self.check_captures();
         self.check_slow_revive();
-        self.tidy_extras();
+        self.tidy_extras(lead);
+        if self.tabs.list.iter().any(|t| t.audio || t.view.as_ref().is_some_and(|v| v.shared.downloading())) {
+            self.noisy_at = self.seconds;
+        }
         let active = self.tabs.active;
         if let Some(t) = self.tabs.get_mut(active).filter(|t| t.icon.is_none() && !t.busy && !t.blank() && t.icon_asks < 3) {
             if let Some(v) = t.view.clone() {
@@ -2046,12 +2203,12 @@ impl App {
                 later(move || v.ask_icon());
             }
         }
-        if self.seconds.is_multiple_of(2) {
+        if lead && self.seconds.is_multiple_of(2) {
             let detail = self.debug.is_some() || self.card.is_some() || self.quiet() || self.seconds.is_multiple_of(6);
             self.take_sample(detail);
         }
         // Gently soon after an unload, thoroughly once nothing was unloaded for a while.
-        if self.purge_at.is_some_and(|s| self.seconds >= s) && !self.busy() {
+        if lead && self.purge_at.is_some_and(|s| self.seconds >= s) && !self.busy() {
             let deep = self.purge_deep;
             // Workers first, so what they held is dropped too.
             if let Some(v) = self.tabs.current().filter(|t| t.state == State::Live).and_then(|t| t.view.clone()) {
@@ -2065,7 +2222,7 @@ impl App {
         // short wait would be heard.
         if self.busy() || (self.rest_at.is_some() && self.tabs.list.iter().any(|t| t.audio)) {
             self.rest_at = Some(self.seconds + 15);
-        } else if self.rest_at.is_some_and(|s| self.seconds >= s) {
+        } else if lead && self.rest_at.is_some_and(|s| self.seconds >= s) {
             self.rest_at = None;
             let shared = |p: &&budget::Measured| matches!(p.info.kind, "GPU" | "Browser" | "Utility");
             let pids: Vec<u32> = self.sample.web.iter().filter(shared).map(|p| p.info.pid).collect();
@@ -2073,18 +2230,18 @@ impl App {
             std::thread::spawn(move || pids.into_iter().for_each(budget::give_back));
         }
         let covered = self.stages.iter().any(|s| s.visible && !s.home);
-        if self.seconds.is_multiple_of(10) && !covered && self.pops().next().is_none() && self.last_frame.is_none() {
+        if lead && self.seconds.is_multiple_of(10) && !covered && self.pops().next().is_none() && self.last_frame.is_none() {
             let home = self.stages.iter().filter(|s| s.visible).map(|s| s.island(self.scale)).max_by_key(|r| r.right - r.left);
             let area = self.frame_px().iter().chain(&home).map(|r| (r.right - r.left) * (r.bottom - r.top)).sum();
             self.gfx.trim(area);
             win::trim_heaps();
         }
-        if self.seconds.is_multiple_of(30) {
+        if lead && self.seconds.is_multiple_of(30) {
             self.save_session();
             self.history.save();
         }
-        if self.seconds.is_multiple_of(120) {
-            cache::trim(&self.tabs.ids());
+        if lead && self.seconds.is_multiple_of(120) {
+            later(many::trim_cache);
         }
         // The countdown in an open tooltip.
         if self.card.is_some() && self.hover.is_some_and(|h| matches!(h.1, Act::Tab(_))) {
@@ -2099,18 +2256,18 @@ impl App {
         let EnvState::Ready(env) = &self.env else {
             self.sample = Sample::take(Vec::new());
             self.shown_mb = self.sample.total_mb();
-            return self.redraw();
+            return later(|| _ = super::each(|a| a.redraw()));
         };
         let env = env.clone();
-        if !self.tabs.list.iter().any(|t| t.view.is_some()) {
-            // No page anywhere: the runtime is shutting its processes down.
-            return later(move || post(Event::Sample(env.processes(), None)));
-        }
-        if !detail {
-            return later(move || post(Event::Sample(env.processes(), None)));
-        }
-        let views: Vec<_> = self.tabs.list.iter().filter_map(|t| Some((t.id, t.view.clone()?))).collect();
         later(move || {
+            let mut views = Vec::new();
+            if detail {
+                super::each(|a| views.extend(a.tabs.list.iter().filter_map(|t| Some((t.id, t.view.clone()?)))));
+            }
+            if views.is_empty() {
+                // Also with no page anywhere: the runtime is shutting its processes down.
+                return post(Event::Sample(env.processes(), None));
+            }
             let frames = views.iter().filter_map(|(id, v)| Some((*id, v.frame_id()?))).collect();
             env.processes_with_frames(move |list| post(Event::Sample(list, Some(frames))));
         });
@@ -2118,7 +2275,19 @@ impl App {
 
     pub fn sampled(&mut self, list: Vec<crate::web::ProcessInfo>, frames: Option<Vec<(u64, u32)>>) {
         self.sample = Sample::take(list);
-        self.peak_mb = self.peak_mb.max(self.sample.total_mb());
+        let now = self.sample.total_mb();
+        self.peak_mb = self.peak_mb.max(now);
+        // It wobbles by a megabyte all the time; that isn't worth painting for.
+        let new = now.abs_diff(self.shown_mb) >= 2 || self.shown_mb == 0;
+        if new || self.debug.is_some() {
+            self.shown_mb = now;
+        }
+        later(move || {
+            super::each(|a| a.measured(frames.as_deref(), new));
+            many::enforce();
+        });
+    }
+    fn measured(&mut self, frames: Option<&[(u64, u32)]>, new: bool) {
         if let Some(f) = frames {
             for t in &mut self.tabs.list {
                 t.frame = f.iter().find(|x| x.0 == t.id && t.view.is_some()).map(|x| x.1);
@@ -2126,22 +2295,21 @@ impl App {
             }
             self.check_devtools();
         }
-        self.enforce_budget();
-        // It wobbles by a megabyte all the time; that isn't worth painting for.
-        let now = self.sample.total_mb();
-        if now.abs_diff(self.shown_mb) >= 2 || self.shown_mb == 0 || self.debug.is_some() {
-            self.shown_mb = now;
+        if new || self.debug.is_some() {
             self.place_popups();
             self.redraw();
         }
     }
 
-    /// One step towards the budget, then measure again. Never touches the live tab.
-    pub fn enforce_budget(&mut self) {
-        if !policy::over_budget(self.sample.total_mb(), self.settings.budget_mb) {
-            return;
-        }
-        match policy::next_step(&self.tabs.candidates()) {
+    pub fn over_budget(&self) -> bool {
+        policy::over_budget(self.sample.total_mb(), self.settings.budget_mb)
+    }
+    pub fn enforce_budget(&self) {
+        later(many::enforce);
+    }
+    /// One step towards the budget, then measure again. Never touches a visible tab.
+    pub fn free_some(&mut self, step: Option<policy::Step>) {
+        match step {
             Some(policy::Step::Suspend(id)) => {
                 self.suspend(id);
                 // Count it as done, so a page that refuses to suspend is unloaded next.
@@ -2190,20 +2358,8 @@ impl App {
 
     // ---- leaving ----
 
-    pub fn save_session(&mut self) {
-        if !self.settings.restore_tabs && !self.restart {
-            return Session::forget();
-        }
-        // Empty tabs aren't saved, so they don't count for the place of the visible one either.
-        let kept = |t: &&Tab| t.nav.current().is_some();
-        let at = |id: u64| self.tabs.list.iter().filter(kept).position(|t| t.id == id);
-        let s = Session {
-            split: self.split.as_ref().filter(|s| s.keep.is_none()).and_then(|s| Some((at(s.left)?, at(s.right)?, s.ratio))),
-            resume: self.restart,
-            active: self.tabs.list.iter().take_while(|t| t.id != self.tabs.active).filter(kept).count(),
-            tabs: self.tabs.list.iter().filter(kept).map(Tab::save).collect(),
-        };
-        s.save();
+    pub fn save_session(&self) {
+        later(many::save_session);
     }
 
     /// Looks for an update, or restarts into the one that's in place.
@@ -2223,20 +2379,32 @@ impl App {
         }
     }
 
-    pub fn save_all(&mut self) {
+    pub fn save_place(&mut self) {
         let (r, max) = win::placement(self.main);
         if !self.fullscreen {
             self.settings.window = Some([r.left, r.top, r.right, r.bottom]);
             self.settings.maximized = max;
         }
         self.settings.save();
-        self.save_session();
         self.history.dirty = true;
         self.history.save();
     }
 
-    /// Captures the visible page like any tab that's left, then saves and quits.
+    /// Closes this window. With the last one, or for a restart, that ends Wisp.
     pub fn begin_exit(&mut self) {
+        if self.exiting {
+            return;
+        }
+        if self.restart {
+            return later(|| _ = super::each(App::leave_for_good));
+        }
+        if super::count() > 1 {
+            return self.close_window();
+        }
+        self.leave_for_good();
+    }
+    /// Captures the visible page like any tab that's left. When all windows have, Wisp ends.
+    pub fn leave_for_good(&mut self) {
         if std::mem::replace(&mut self.exiting, true) {
             return;
         }
@@ -2248,14 +2416,20 @@ impl App {
     }
     /// Everything that was asked of the pages before they go has arrived.
     pub fn exit_if_done(&mut self) {
-        if self.exiting && !self.signing_off && self.tabs.list.iter().all(|t| t.capture.is_none()) {
-            self.finish_exit();
+        if self.exiting && !self.gone && !self.signing_off && self.tabs.list.iter().all(|t| t.capture.is_none()) {
+            self.exit_ready();
         }
     }
-
-    pub fn finish_exit(&mut self) {
+    fn exit_ready(&mut self) {
         win::kill_timer(self.main, T_EXIT);
-        self.save_all();
+        self.ready = true;
+        later(many::finish);
+    }
+    /// All is saved.
+    pub fn let_go(&mut self) {
+        if std::mem::replace(&mut self.gone, true) {
+            return;
+        }
         for id in self.tabs.ids() {
             self.close_view(id);
         }

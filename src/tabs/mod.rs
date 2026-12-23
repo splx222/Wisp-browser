@@ -11,9 +11,16 @@ use crate::ui::gfx::Icon;
 use crate::web::View;
 use history::NavList;
 use state::State;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
+
+thread_local! {
+    /// The highest id so far and a count of tab switches. One for all windows.
+    static NEXT: Cell<u64> = const { Cell::new(0) };
+    static CLOCK: Cell<u64> = const { Cell::new(0) };
+}
 
 /// A snapshot and state capture that hasn't finished yet.
 pub struct Capture {
@@ -161,6 +168,7 @@ impl Tab {
     }
 
     pub fn from_saved(s: SavedTab) -> Tab {
+        NEXT.set(NEXT.get().max(s.id));
         Tab {
             title: s.title,
             nav: s.nav,
@@ -180,8 +188,8 @@ pub struct TabList {
     pub active: u64,
     /// Closed tabs and where they stood, newest last.
     pub closed: Vec<(usize, SavedTab)>,
-    next_id: u64,
-    clock: u64,
+    /// The id given out last here.
+    newest: u64,
 }
 
 impl TabList {
@@ -206,19 +214,20 @@ impl TabList {
 
     pub fn fresh_id(&mut self) -> u64 {
         let top = self.list.iter().map(|t| t.id).chain(self.closed.iter().map(|t| t.1.id)).max().unwrap_or(0);
-        self.next_id = self.next_id.max(top) + 1;
-        self.next_id
+        self.newest = NEXT.get().max(top) + 1;
+        NEXT.set(self.newest);
+        self.newest
     }
 
     /// The id given out last.
     pub fn newest(&self) -> u64 {
-        self.next_id
+        self.newest
     }
 
     /// Marks a tab as the most recently used one.
     pub fn touch(&mut self, id: u64) {
-        self.clock += 1;
-        let c = self.clock;
+        let c = CLOCK.get() + 1;
+        CLOCK.set(c);
         if let Some(t) = self.get_mut(id) {
             t.last_used = c;
         }

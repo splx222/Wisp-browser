@@ -11,6 +11,7 @@ from site_ import Handler, Site
 OUT = Path(sys.argv[1])
 site = Site()
 results = []
+EXE_HASTY = Path(os.environ.get("WISP_EXE", EXE))
 
 
 def say(name, ok, detail=""):
@@ -256,6 +257,24 @@ def check_crash():
         say("11 tabs of a killed renderer show Crashed with their snapshot", [t["state"] for t in s["tabs"]] == ["Crashed"] * 2 and s["stage"]["note"] and s["stage"]["picture"],
             f"{[t['state'] for t in s['tabs']]}, note {s['stage']['note']!r}, {len(pids)} renderer(s) killed")
         a.do("revive"); a.loaded(1); say("11 clicking brings the page back", a.tab(1)["state"] == "Live")
+
+
+def check_hasty():
+    """Tabs closed in the very moment their page is being made: Edge must not take Wisp down with it."""
+    import random
+    def one(seed, out):
+        r = random.Random(seed)
+        with start(f"hasty{seed}", exe=EXE_HASTY) as a:
+            a.do("go " + site.url("one")); a.loaded(0); n = 0
+            try:
+                end = time.time() + 40
+                while time.time() < end:
+                    a.do("newtab " + site.url(f"h{n % 7}")); time.sleep(r.uniform(.08, .5)); a.do("close 1"); n += 1; time.sleep(r.choice((0, .05, .2)))
+                    if n % 5 == 0: a.state()
+                time.sleep(1); out.append((n, len(a.state()["tabs"]) == 1))
+            except Exception: out.append((n, False))
+    out = []; ts = [threading.Thread(target=one, args=(i, out)) for i in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]
+    say("closing tabs while their page is being made", len(out) == 4 and all(o for _, o in out), f"{out}")
 
 
 def check_clean():

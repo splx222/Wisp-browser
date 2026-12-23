@@ -6,6 +6,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     NewTab,
+    NewWindow,
     CloseTab,
     ReopenTab,
     NextTab,
@@ -49,6 +50,7 @@ pub fn shortcut(vk: u16, m: Mods) -> Option<Action> {
     Some(match (m.ctrl, m.shift, m.alt) {
         (true, false, false) => match k {
             VK_T => A::NewTab,
+            VK_N => A::NewWindow,
             VK_W | VK_F4 => A::CloseTab,
             VK_TAB | VK_NEXT => A::NextTab,
             VK_PRIOR => A::PrevTab,

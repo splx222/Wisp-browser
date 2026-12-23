@@ -1,6 +1,7 @@
-"""Checks for the strip, extensions, split screen, empty tabs, passwords, sign-ins and the corner buttons.
+"""Checks for the strip, extensions, split screen, empty tabs, passwords, sign-ins, the corner buttons, carried
+tabs and several windows.
 
-    python features.py OUT strip exts split tabs passwords signins corners
+    python features.py OUT strip exts split tabs passwords signins corners caps pull drag windows
 """
 import base64, hashlib, io, zipfile
 import crx
@@ -199,6 +200,151 @@ def check_corners():
         a.do("panel settings"); time.sleep(.5); a.do("unkeepsite"); a.wait(lambda: a.tab(0)["state"] == "Unloaded", 8); say("never unload: off the list it's unloaded like any other", True)
         try: a.p.wait
         finally: hub.shutdown()
+
+
+class Other:
+    """Another window of the same Wisp: commands and the state go to it."""
+    def __init__(self, a, h): self.a, self.h = a, h
+    def __enter__(self): self.old, self.a.h = self.a.h, self.h; return self.a
+    def __exit__(self, *x): self.a.h = self.old
+
+
+def client(a, h, x, y):
+    """A place on another window's page, in this window's units."""
+    p = w.POINT(x, y); u.ClientToScreen(h, ctypes.byref(p)); u.ScreenToClient(a.h, ctypes.byref(p)); k = a.state()["scale"]
+    return round(p.x / k), round(p.y / k)
+
+
+def carry(a, tab, where):
+    a.do(f"drag {[q['id'] for q in a.state()['tabs']].index(tab)} {where}")
+
+
+def alone(a):
+    if a.state()["split"]: a.do("act split")
+
+
+def check_drag():
+    with start("drag") as a:
+        a.do("size 1200 760"); a.do("go " + site.url("one")); a.loaded(0)
+        for n in ("two", "three"): a.do("newtab " + site.url(n)); a.loaded(-1)
+        for lay in ("top", "side"):
+            if a.state()["layout"].lower() != lay: a.do("act layout"); time.sleep(.8)
+            s = a.state(); k = s["scale"]; l, t, r, b = [v / k for v in s["page"]]; ids = [x["id"] for x in s["tabs"]]; active = [x["id"] for x in s["tabs"] if x["id"] in s["shown"]][0]; third = ids[0]
+            made = s["controllers_made"]
+            path = {"left": l + (r - l) * .12, "middle": (l + r) / 2, "right": r - (r - l) * .12}; y = (t + b) / 2 + 40
+            seen = {}
+            for n, x in path.items():
+                carry(a, third, f"{x:.0f} {y:.0f}"); time.sleep(.45); s = a.state(); seen[n] = s["over"], s["glow"], s["shown"]; a.picture(OUT / f"carry-{lay}-{n}.png")
+            say(f"drag, {lay}: it says what letting go would do", [v[0] for v in seen.values()] == ["Open on the left", "New window", "Open on the right"] and seen["left"][1] and seen["right"][1], str(seen))
+            say(f"drag, {lay}: the page under it is the one the user was on", all(v[2] == [active] for v in seen.values()), str(active))
+            row = (300, 20) if lay == "top" else (100, 130); carry(a, third, f"{row[0]} {row[1]}"); time.sleep(.4); s = a.state(); say(f"drag, {lay}: back over the row it's an ordinary drag again", s["over"] is None and "carry" not in str(s["windows"]).lower())
+            a.do("drop"); time.sleep(.4); ids2 = [x["id"] for x in a.state()["tabs"]]; say(f"drag, {lay}: and keeps its new place", sorted(ids2) == sorted(ids)); ids = ids2
+            for side in ("left", "right"):
+                a.do(f"select {ids.index(active)}"); time.sleep(.5); alone(a); time.sleep(.6)
+                carry(a, third, f"{path[side]:.0f} {y:.0f}"); time.sleep(.3); a.do("drop"); time.sleep(.09); a.picture(OUT / f"side-{lay}-{side}-moving.png"); time.sleep(1.2); s = a.state(); want = [third, active] if side == "left" else [active, third]
+                say(f"drag, {lay}: dropped on the {side}, it opens there", s["split"] and [s["split"]["left"], s["split"]["right"]] == want and not s["glow"] and s["over"] is None, str(s["split"]))
+                a.wait(lambda: all(not x["busy"] for x in a.state()["tabs"] if x["id"] in s["shown"]), 10); time.sleep(.5); a.picture(OUT / f"side-{lay}-{side}.png")
+            other = [i for i in ids if i not in (third, active)][0]
+            carry(a, other, f"{path['left']:.0f} {y:.0f}"); time.sleep(.5); a.picture(OUT / f"carry-{lay}-pair.png"); a.do("drop"); time.sleep(1); s = a.state()["split"]; say(f"drag, {lay}: onto a side of two pages, it takes that one's place", [s["left"], s["right"]] == [other, third], str(s))
+            carry(a, other, f"{path['right']:.0f} {y:.0f}"); time.sleep(.3); a.do("drop"); time.sleep(1); s = a.state()["split"]; say(f"drag, {lay}: one of the two onto the other side swaps them", [s["left"], s["right"]] == [third, other], str(s))
+            alone(a); time.sleep(.8)
+            carry(a, ids[0], f"{path['right']:.0f} {y:.0f}"); time.sleep(.2); a.do("act escape"); time.sleep(.5); s = a.state(); say(f"drag, {lay}: Esc puts it back", s["over"] is None and not s["glow"] and not s["split"] and len(s["tabs"]) == 3)
+
+
+def check_caps():
+    """The window buttons come down at the top right corner and go again; panels reach the window's top."""
+    with start("caps") as a:
+        a.do("size 1200 760")
+        if a.state()["layout"].lower() != "side": a.do("act layout")
+        a.do("cursor 500 400"); a.do("go " + site.url("v", "/strip")); a.loaded(0); time.sleep(.8)
+        there = lambda: sum(n["act"] in ("Minimize", "Maximize", "CloseWindow") for n in a.state()["nodes"]); k = a.state()["scale"]
+        c = w.RECT(); u.GetClientRect(a.h, ctypes.byref(c)); wide = c.right / k; near = f"{int(wide - 60)} 3"; hidden = there()
+        a.do(f"cursor {int(wide - 60)} 60"); a.do(f"hover {int(wide - 60)} 60"); time.sleep(.5); far = there()
+        a.do("cursor " + near); a.do("hover " + near); time.sleep(.09); a.picture(OUT / "caps-moving.png"); time.sleep(.6); out = there(); a.picture(OUT / "caps.png")
+        a.do("cursor 500 400"); time.sleep(1); say("caps: they come down only very close to the corner, and go again", (hidden, far, out, there()) == (0, 0, 3, 0), str((hidden, far, out, there())))
+        for p in ("settings", "downloads"):
+            a.do("panel " + p); time.sleep(.8); r = w.RECT(); u.GetWindowRect(a.state()["windows"]["Panel"], ctypes.byref(r)); m = w.POINT(0, 0); u.ClientToScreen(a.h, ctypes.byref(m)); a.picture(OUT / f"caps-{p}.png")
+            say(f"caps: the {p} panel covers the full height", abs(r.top - m.y) <= 1 and abs(r.bottom - m.y - c.bottom) <= 10 * k, f"{r.top - m.y} to {r.bottom - m.y} of {c.bottom}")
+        a.do("cursor " + near); a.do("hover " + near); time.sleep(.6); say("caps: and the buttons work through it", (at(a, int((wide - 20) * k), int(16 * k)), at(a, int((wide - 66) * k), int(16 * k))) == (20, 9))
+
+
+def pull(a, h, act, to, steps=6):
+    """The mouse takes a tab and brings it there, through the same messages Windows sends."""
+    s = a.state(); k = s["scale"]; q = [x["r"] for x in s["peek_nodes" if h != a.h else "nodes"] if x["act"] == act][0]
+    x0, y0 = int((q[0] + 30) * k), int((q[1] + 12) * k); x1, y1 = (int(v * k) for v in to)
+    u.PostMessageW(h, 0x200, 0, y0 << 16 | x0); u.PostMessageW(h, 0x201, 1, y0 << 16 | x0); time.sleep(.15)
+    for i in range(1, steps + 1):
+        x, y = x0 + (x1 - x0) * i // steps, y0 + (y1 - y0) * i // steps; u.PostMessageW(h, 0x200, 1, (y & 0xffff) << 16 | (x & 0xffff)); time.sleep(.05)
+    time.sleep(.35); return a.state()["over"], (x1, y1)
+
+
+def check_pull():
+    with start("pull") as a:
+        a.do("size 1200 760"); a.do("go " + site.url("one")); a.loaded(0)
+        for n in ("two", "three"): a.do("newtab " + site.url(n)); a.loaded(-1)
+        for mode in ("top", "side", "hidden"):
+            if mode == "hidden": a.do("act sidebar"); time.sleep(.8)
+            elif a.state()["layout"].lower() != mode: a.do("act layout"); time.sleep(.8)
+            s = a.state(); ids = [x["id"] for x in s["tabs"]]; active = s["shown"][0]; other = [i for i in ids if i != active][0]
+            h = a.h
+            if mode == "hidden": a.do("peek"); time.sleep(.6); h = a.state()["windows"]["Peek"]
+            over, (x, y) = pull(a, h, f"Tab({other})", ((s["page"][2] * .92) / s["scale"], 420)); a.picture(OUT / f"pull-{mode}.png")
+            tint = [q for q in a.windows("WispPopup") if u.GetLayeredWindowAttributes(q, None, ctypes.byref(c := ctypes.c_ubyte()), ctypes.byref(f := w.DWORD())) and f.value & 2 and c.value > 40]
+            u.PostMessageW(h, 0x202, 0, y << 16 | x); time.sleep(1); s = a.state()
+            say(f"pull, {mode}: with the mouse onto the right side", over == "Open on the right" and len(tint) == 1 and s["split"] and [s["split"]["left"], s["split"]["right"]] == [active, other], f"{over} {s['split']}")
+            alone(a); time.sleep(.8)
+
+
+def check_windows():
+    a = start("windows", keep=False)
+    with a:
+        a.do("size 1200 760"); a.do("go " + site.url("one", "/strip")); a.loaded(0)
+        for n in ("two", "three"): a.do("newtab " + site.url(n)); a.loaded(-1)
+        a.do("newtab " + site.url("v", "/strip")); a.loaded(3); time.sleep(.6); s = a.state(); first = a.h; k = s["scale"]; ids = [x["id"] for x in s["tabs"]]; ticks = a.js("window.mine=7;m"); made, pid = s["controllers_made"], a.p.pid
+        l, t, r, b = [v / k for v in s["page"]]; own = s["own_mb"]
+        carry(a, ids[3], f"{(l + r) / 2:.0f} {(t + b) / 2:.0f}"); time.sleep(.3); a.do("drop"); time.sleep(1); wins = a.windows("WispWindow"); say("windows: dropped in the middle, the tab has a window of its own", len(wins) == 2, str(len(wins)))
+        second = [h for h in wins if h != first][0]
+        with Other(a, second):
+            s = a.state(); js = a.js("[window.mine, m]"); a.picture(OUT / "window-second.png"); say("windows: its page moved along without loading again", [x["id"] for x in s["tabs"]] == [ids[3]] and js[0] == 7 and js[1] > ticks and s["controllers_made"] == made, f"{js} {s['controllers_made'] - made} new controllers")
+            page_mouse(a, ("Moved", 250, 14, False), ("Pressed", 250, 14, True), ("Released", 250, 14, False)); say("windows: and still works", a.tab(0)["title"].startswith("pressed"), a.tab(0)["title"])
+        s = a.state(); a.picture(OUT / "window-first.png"); say("windows: the first one shows the tab before", [x["id"] for x in s["tabs"]] == ids[:3] and len(s["shown"]) == 1)
+        a.do("unloadafter Never"); both = lambda: [q for h in (first, second) for q in Other(a, h).__enter__().state()["tabs"]]
+        with Other(a, second):
+            for n in ("p1", "p2", "p3"): a.do("newtab " + site.url(n)); a.loaded(-1); time.sleep(.3)
+        time.sleep(1); t = both(); a.h = first; warm = sum(q["internal"] == "Warm" for q in t); say("windows: two paused tabs at most in both together", warm == 2 and sum(q["internal"] == "Live" for q in t) == 2, str([q["internal"] for q in t]))
+        a.do("budget 1"); time.sleep(3); t = both(); a.h = first; say("windows: over the budget, only the visible page of each stays", sorted(q["internal"] for q in t) == ["Ghost"] * 5 + ["Live"] * 2, str([q["internal"] for q in t])); a.do("budget 600")
+        with Other(a, second):
+            for _ in range(3): a.do("close 1"); time.sleep(.2)
+            a.loaded(0)
+        time.sleep(2.5); s = a.state(); say("windows: Wisp's own part of the memory", s["own_mb"] < 30, f"{own:.1f} MB with one window, {s['own_mb']:.1f} MB with two")
+        with Other(a, second): t2 = a.state()["total_mb"]
+        say("windows: both show the same total", abs(a.state()["total_mb"] - t2) <= 3, f"{a.state()['total_mb']} and {t2} MB")
+        lay = a.state()["layout"]; a.do("act layout"); a.do("theme dark"); time.sleep(1); one = a.state(); a.picture(OUT / "window-first-follow.png")
+        with Other(a, second): two = a.state(); a.picture(OUT / "window-second-follow.png")
+        say("windows: layout and theme change in both", one["layout"] == two["layout"] != lay and one["dark"] and two["dark"] and two["tabs"][0]["internal"] == "Live", f"{one['layout']} {two['layout']}")
+        u.SetWindowPos(second, None, 60, 60, 0, 0, 0x15)
+        rr = w.RECT(); u.GetWindowRect(first, ctypes.byref(rr)); u.SetWindowPos(first, None, 700, 200, 0, 0, 0x15); time.sleep(.3)
+        with Other(a, second): s = a.state(); pg = s["page"]
+        x, y = client(a, second, pg[0] + int((pg[2] - pg[0]) * .1), (pg[1] + pg[3]) // 2); carry(a, ids[0], f"{x} {y}"); time.sleep(.4); over = a.state()["over"]; a.do("drop"); time.sleep(1.5)
+        with Other(a, second):
+            s = a.state(); a.wait(lambda: all(not q["busy"] for q in a.state()["tabs"] if q["id"] in s["shown"]), 10); time.sleep(.6); a.picture(OUT / "window-second-pair.png"); say("windows: onto the left of another window's page, it opens there beside it", over == "Open on the left" and s["split"] and s["split"]["left"] == ids[0] and s["split"]["right"] == ids[3], f"{over} {s['split']}")
+            nodes = [q for q in s["nodes"] if q["act"].startswith("Tab(")]; q = nodes[0]["r"]; at_ = int((q[0] + 20) * k), int((q[1] + 12) * k)
+        x, y = client(a, second, *at_); carry(a, ids[1], f"{x} {y}"); time.sleep(.4); over = a.state()["over"]; a.do("drop"); time.sleep(1)
+        with Other(a, second): s = a.state(); say("windows: onto another window's tabs, it joins them", over == "Move to this window" and ids[1] in [q["id"] for q in s["tabs"]] and s["shown"] == [ids[1]], f"{over} {[q['id'] for q in s['tabs']]}")
+        left = a.state(); say("windows: every tab is in exactly one", [q["id"] for q in left["tabs"]] == [ids[2]])
+        time.sleep(1); a.do("quit"); a.p.wait(12); f = json.loads((a.data / "session.json").read_text(encoding="utf8")); say("windows: both are saved", len(f["tabs"]) == 1 and len(f["more"]) == 1 and len(f["more"][0]["tabs"]) == 3)
+    b = Wisp(a.data, keep=True)
+    with b:
+        b.wait(lambda: len(b.windows("WispWindow")) == 2, 10); time.sleep(1.5); state = {}
+        for h in b.windows("WispWindow"):
+            with Other(b, h): state[h] = b.state()
+        n = sorted(len(s["tabs"]) for s in state.values()); say("windows: and come back with their tabs, one page each", n == [1, 3] and all(sum(q["internal"] in ("Live", "Reviving") for q in s["tabs"]) <= 2 for s in state.values()), str(n))
+        big, small = sorted(state, key=lambda h: -len(state[h]["tabs"])); u.PostMessageW(big, 0x10, 0, 0); b.h = small; b.wait(lambda: len(b.windows("WispWindow")) == 1, 8); time.sleep(.5); say("windows: closing one leaves the other running", b.p.poll() is None and len(b.state()["tabs"]) == 1)
+        b.do("act reopen"); time.sleep(.6); say("windows: its tabs can be opened again here", len(b.state()["tabs"]) == 2)
+        b.do("newwindow"); b.wait(lambda: len(b.windows("WispWindow")) == 2, 8); time.sleep(.5); new = [h for h in b.windows("WispWindow") if h != small][0]
+        with Other(b, new): s = b.state(); b.picture(OUT / "window-empty.png"); say("windows: Ctrl+N opens an empty one", len(s["tabs"]) == 1 and s["stage"]["home"])
+        u.PostMessageW(small, 0x10, 0, 0); b.h = new; b.wait(lambda: len(b.windows("WispWindow")) == 1, 8); time.sleep(3); s = b.state(); say("windows: the first one may go too, and the clock and the measuring go on", s["total_mb"] > 0 and b.p.poll() is None, f"{s['total_mb']} MB")
+        b.do("newtab " + site.url("two")); b.loaded(-1); u.PostMessageW(new, 0x10, 0, 0); b.p.wait(10); say("windows: closing the last one ends Wisp", b.p.poll() is not None)
 
 
 if __name__ == "__main__":

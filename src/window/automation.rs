@@ -1,7 +1,7 @@
 //! Test commands, only accepted with `--automation`. A script sends them over WM_COPYDATA and
 //! reads the state back from a file, so checks run without touching the user's mouse or focus.
 
-use super::app::App;
+use super::app::{App, Press};
 use super::keys::Action;
 use super::{later, post, Event};
 use crate::app_info;
@@ -113,7 +113,7 @@ impl App {
             "extremove" => num().first().into_iter().for_each(|i| self.act(Act::ExtRemove(*i as u8), self.main)),
             "budget" => {
                 self.settings.budget_mb = rest.parse().ok();
-                self.settings.save();
+                self.save_settings();
                 self.enforce_budget();
             }
             "unloadafter" => {
@@ -184,13 +184,15 @@ impl App {
                 if let [x, y] = num()[..] {
                     let s = self.scale;
                     let h = self.peek.as_ref().map_or(self.main, |p| p.hwnd);
+                    self.hover_corner(h, (x as f32 * s) as i32, (y as f32 * s) as i32);
                     self.hover_at(h, (x as f32 * s) as i32, (y as f32 * s) as i32);
                 }
             }
             "peak" => self.peak_mb = 0,
             "theme" => {
                 win::TEST_THEME.store(if rest == "dark" { 2 } else { 1 }, Relaxed);
-                self.retheme();
+                // Windows tells every window by itself.
+                later(|| _ = super::each(App::retheme));
             }
             "dpi" => {
                 win::TEST_DPI.store(rest.parse().unwrap_or(0), Relaxed);
@@ -211,7 +213,27 @@ impl App {
                 }
             }
             "dump" => self.dump(rest),
-            "quit" => self.begin_exit(),
+            "quit" => later(|| _ = super::each(App::leave_for_good)),
+            "newwindow" => later(super::many::open_empty),
+            "tonewwindow" => first.into_iter().for_each(|i| self.own_window(i)),
+            // Where the pointer carries a tab, in window units: "drag 1 500 300", then "drop".
+            "drag" => {
+                if let [_, x, y] = num()[..] {
+                    let (was, i) = (self.tabs.active, first.unwrap_or(0));
+                    if self.drag.is_none() {
+                        self.press = Some(Press { hwnd: HWND::default(), act: Act::Tab(i), x: 0.0, y: 0.0, grab: (20.0, 12.0), dragging: true, was });
+                        self.activate(i);
+                    }
+                    self.drag_tab(i, (20.0, 12.0), (x as f32, y as f32));
+                }
+            }
+            "drop" => {
+                self.press = None;
+                self.drop_carried();
+                (self.drag, self.press) = (None, None);
+                self.redraw();
+                self.kick();
+            }
             _ => app_info::log(&format!("unknown command {cmd}")),
         }
     }
@@ -244,7 +266,7 @@ impl App {
             "split": self.split.as_ref().map(|s| json!({"left": s.left, "right": s.right, "ratio": s.ratio, "ending": s.keep.is_some()})),
             "shown": self.shown(), "panes": self.shown().iter().map(|i| { let r = self.tab_px(*i); [r.left, r.top, r.right, r.bottom] }).collect::<Vec<_>>(),
             "ask": self.ask.as_ref().and(self.asked.as_ref()).map(|a| json!({"title": a.0.title, "detail": a.0.detail, "buttons": a.0.buttons.iter().map(|b| b.0).collect::<Vec<_>>()})),
-            "exts": self.exts.as_ref().map(|p| nodes(p.hwnd)), "line": self.line.is_some(), "editing": self.editing, "home": self.home, "typed": self.typed,
+            "exts": self.exts.as_ref().map(|p| nodes(p.hwnd)), "line": self.line.is_some(), "over": self.drag.as_ref().and_then(|d| d.out).map(|o| o.says()), "glow": self.glow.is_some(), "windows_open": super::count(), "editing": self.editing, "home": self.home, "typed": self.typed,
             "download_news": self.download_news, "upgrade": crate::ui::chrome::upgrade(self), "logins": self.logins.len(), "kept_sites": block::rules(|r| r.sites.kept()),
         });
         let mut v = json!({

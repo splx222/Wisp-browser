@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::anim::{id, Key};
-use super::chrome::{badge, Badge};
+use super::chrome::{badge, Badge, BUTTON_H};
 use super::gfx::{Align, Canvas, Font, FIELD, TITLE};
 use super::theme::Theme;
 use super::{Act, Rect, Role, Section};
@@ -124,12 +124,14 @@ pub fn draw(app: &App, c: &mut Canvas, section: Section, scroll: f32) -> f32 {
         c.round(Rect::new(0.0, 0.0, c.w, c.h), 6.0, th.panel);
         c.outline(Rect::new(0.0, 0.0, c.w, c.h), 6.0, th.edge(), c.px);
     }
+    // At the window's top the first bit is left free: it moves the window and holds its buttons.
+    let head = HEAD + if app.panel_tops() { BUTTON_H } else { 0.0 };
     // A section fades in when it's switched to.
     let show = c.fx.ease_from(Key::Show, id(section), 1.0, 0.0);
-    c.clip(Rect::new(0.0, HEAD, c.w, c.h - HEAD));
+    c.clip(Rect::new(0.0, head, c.w, c.h - head));
     let mut end = 0.0;
     c.faded(show.max(0.005), |c| {
-        let mut f = Flow { app, c, y: HEAD + 4.0 - scroll, texts: 0 };
+        let mut f = Flow { app, c, y: head + 4.0 - scroll, texts: 0 };
         match section {
             Section::Settings => settings(&mut f),
             Section::History => history(&mut f),
@@ -150,7 +152,7 @@ pub fn draw(app: &App, c: &mut Canvas, section: Section, scroll: f32) -> f32 {
     ] {
         // Closer together where the window is narrow.
         let w = c.g.measure(name, FIELD, 200.0).0 + if c.w < WIDTH { 7.0 } else { 16.0 };
-        let r = Rect::new(x, 10.0, w, 28.0);
+        let r = Rect::new(x, head - 38.0, w, 28.0);
         let act = Act::Section(s);
         let hot = c.fx.on(Key::Hover, id(act), app.hover.is_some_and(|h| h.1 == act) || app.panel_focus == Some(act));
         c.round(r, 6.0, th.hover.alpha(hot));

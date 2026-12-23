@@ -9,6 +9,7 @@ use crate::ui::anim::Spring;
 use crate::ui::stage::Stage;
 use crate::ui::win;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::{HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
 
 /// The gap between the two pages, which is also what's dragged.
 const GAP: f32 = 6.0;
@@ -22,11 +23,13 @@ pub struct Split {
     pub at: Spring,
     /// On its way to a single page: the tab that stays.
     pub keep: Option<u64>,
+    /// On its way in, the right page slides off the left one.
+    pub uncovers: bool,
 }
 
 impl Split {
     pub fn new(left: u64, right: u64, ratio: f32) -> Split {
-        Split { left, right, ratio, at: Spring::part(ratio).speed(24.0), keep: None }
+        Split { left, right, ratio, at: Spring::part(ratio).speed(24.0), keep: None, uncovers: false }
     }
     pub fn has(&self, id: u64) -> bool {
         self.left == id || self.right == id
@@ -76,12 +79,12 @@ impl App {
         let cut = |x: f32| (w * x).round();
         let moving = !s.at.done();
         if pane == 0 {
-            let width = if moving { w } else { cut(s.ratio) - half.round() };
+            let width = if moving && !s.uncovers { w } else { cut(s.ratio) - half.round() };
             return RECT { right: all.left + width as i32, ..all };
         }
         // The gap closes on the way to the left edge.
         let from = cut(s.at.x) + (half * (s.at.x / s.ratio).min(1.0)).round();
-        let width = if moving && s.at.to == 0.0 { w } else { w - cut(s.ratio) - half.round() };
+        let width = if moving && (s.at.to == 0.0 || s.uncovers) { w } else { w - cut(s.ratio) - half.round() };
         let left = all.left + from as i32;
         RECT { left, right: if moving { left + width as i32 } else { all.right.max(left) }, ..all }
     }
@@ -112,6 +115,59 @@ impl App {
     pub fn on_divider(&self, h: HWND, x: i32) -> bool {
         let r = self.divider_px();
         h == self.main && r.right > r.left && x >= r.left - 1 && x < r.right + 1
+    }
+
+    /// Opens a tab beside the visible page, on the chosen side. Of two pages, the one on the other
+    /// side stays.
+    pub fn split_on(&mut self, id: u64, right: bool) {
+        if self.fullscreen || self.tabs.get(id).is_none() {
+            return;
+        }
+        if let Some(s) = self.split_shown().filter(|s| s.keep.is_none()) {
+            if s.has(id) {
+                if (s.right == id) != right {
+                    self.swap_sides();
+                }
+                return self.activate(id);
+            }
+            let stay = if right { s.left } else { s.right };
+            self.split.iter_mut().for_each(|s| s.keep = Some(stay));
+            self.finish_split();
+        }
+        if right {
+            return self.split_with(id);
+        }
+        let base = self.tabs.active;
+        self.split_with(id);
+        if base == id || self.split_shown().is_none() {
+            return;
+        }
+        // The page that was there makes way to the right and shows the new one underneath.
+        self.swap_sides();
+        if let Some(s) = &mut self.split {
+            (s.uncovers, s.ratio) = (true, 0.5);
+            s.at.snap(0.0);
+            s.at.go(0.5);
+        }
+        self.place_page(true);
+        let stage = self.stages[1].hwnd;
+        let host = self.tabs.get(base).and_then(|t| t.host);
+        later(move || {
+            let up = |h| win::set_pos(h, Some(HWND_TOP), RECT::default(), SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            host.into_iter().for_each(up);
+            up(stage);
+        });
+        self.kick();
+    }
+    fn swap_sides(&mut self) {
+        let Some(s) = &mut self.split else { return };
+        std::mem::swap(&mut s.left, &mut s.right);
+        s.ratio = 1.0 - s.ratio;
+        s.at.snap(s.ratio);
+        self.stages.swap(0, 1);
+        self.place_page(true);
+        self.place_edit();
+        self.redraw();
     }
 
     /// Opens a tab beside the visible one.
@@ -145,7 +201,7 @@ impl App {
             return self.redraw();
         }
         if let Some(s) = &mut self.split {
-            s.keep = Some(keep);
+            (s.keep, s.uncovers) = (Some(keep), false);
             s.at.go(if s.left == keep { 1.0 } else { 0.0 });
         }
         if self.tabs.active != keep {
@@ -195,6 +251,7 @@ impl App {
         match (done, ending) {
             (true, true) => self.finish_split(),
             (true, false) => {
+                self.split.iter_mut().for_each(|s| s.uncovers = false);
                 self.place_page(true);
                 self.place_edit();
             }

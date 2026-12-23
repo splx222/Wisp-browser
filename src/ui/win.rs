@@ -320,6 +320,15 @@ pub fn pointer_is_ours(main: HWND) -> bool {
     // SAFETY: takes no pointers.
     test_cursor() || unsafe { GetAncestor(WindowFromPoint(cursor()), GA_ROOTOWNER) == main }
 }
+/// The main window that `h` is, belongs to or sits in.
+pub fn root(h: HWND) -> HWND {
+    // SAFETY: takes no pointers.
+    unsafe { GetAncestor(h, GA_ROOTOWNER) }
+}
+pub fn root_at(p: POINT) -> HWND {
+    // SAFETY: takes no pointers.
+    root(unsafe { WindowFromPoint(p) })
+}
 /// Whether the active window is ours or one of the windows we own.
 pub fn is_active(main: HWND) -> bool {
     // SAFETY: takes no pointers.
@@ -432,6 +441,12 @@ fn wait_refresh(timer: Option<HANDLE>) {
         std::thread::sleep(Duration::from_millis(7));
     }
 }
+/// Another window gets the frames from now on; one that waits may have gone with the old one.
+pub fn clock_to(h: HWND) {
+    if CLOCK_FOR.swap(h.0 as isize, Relaxed) != h.0 as isize {
+        FRAME_WAITS.store(false, Relaxed);
+    }
+}
 pub fn clock_stop() {
     CLOCK_ON.store(false, Relaxed);
 }
@@ -512,6 +527,19 @@ pub fn monitor(h: HWND) -> (RECT, RECT) {
         let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m);
     }
     (m.rcMonitor, m.rcWork)
+}
+
+/// Moved so that all of it is on the screen it's mostly on, and no bigger than that.
+pub fn on_screen(r: RECT) -> RECT {
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: `r` outlives the call and `m` is a live local with its size set.
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut m);
+    }
+    let a = m.rcWork;
+    let (w, h) = ((r.right - r.left).min(a.right - a.left), (r.bottom - r.top).min(a.bottom - a.top));
+    let (x, y) = (r.left.clamp(a.left, a.right - w), r.top.clamp(a.top, a.bottom - h));
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 pub fn on_a_monitor(r: &RECT) -> bool {

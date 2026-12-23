@@ -12,6 +12,7 @@ use crate::storage::settings::UnloadAfter;
 use crate::tabs::{state::State, Tab};
 use crate::update::Update;
 use crate::window::app::App;
+use crate::window::many::Over;
 use std::rc::Rc;
 
 pub const STRIP: f32 = 40.0;
@@ -150,6 +151,8 @@ pub struct Drag {
     pub id: u64,
     pub grab: (f32, f32),
     pub at: (f32, f32),
+    /// Pulled out of its row: what letting go would do.
+    pub out: Option<Over>,
 }
 
 /// Where a dragged tab is, in the list's coordinates before scrolling.
@@ -373,7 +376,7 @@ fn draw_tabs(app: &App, c: &mut Canvas, s: Shape) {
         if !grid {
             (now, then) = if top { (r.right(), to.right()) } else { (r.bottom(), to.y + ROW) };
         }
-        match app.drag.as_ref().filter(|d| d.id == t.id).and_then(|d| dragged(app, d, &l, s)) {
+        match app.drag.as_ref().filter(|d| d.id == t.id && d.out.is_none()).and_then(|d| dragged(app, d, &l, s)) {
             Some(at) => {
                 // Under the pointer, and from there into its place once let go.
                 fx.put(Key::X, t.id, at.x);
@@ -382,6 +385,9 @@ fn draw_tabs(app: &App, c: &mut Canvas, s: Shape) {
             }
             None if seen(&on_screen(r)) => {
                 let look = Look::of(t, app.is_shown(t.id));
+                // Carried away, it leaves a faint one behind.
+                let away = app.drag.as_ref().is_some_and(|d| d.id == t.id);
+                let show = show * fx.ease(Key::Show, id((t.id, "away")), if away { 0.35 } else { 1.0 });
                 c.faded(show.max(0.005), |c| draw_tab(app, c, &look, on_screen(r), (to.w, to.h), s, Some(t)));
             }
             None => {}

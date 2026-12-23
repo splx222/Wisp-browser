@@ -12,6 +12,7 @@ use crate::block::{self, matcher, Page, Request};
 use crate::storage::settings::ThemeChoice;
 use crate::tabs::history::Native;
 use crate::window::keys::{self, Action};
+use crate::window::later;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -20,6 +21,7 @@ use webview2_com::*;
 use windows::core::{Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{CoTaskMemFree, IStream};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 /// What a page or its processes did. Delivered through the message loop.
@@ -309,6 +311,7 @@ pub struct View {
     first: Rc<RefCell<Option<String>>>,
     /// How many pixels at the page's top move the window, and the script that knows it.
     grip: Rc<RefCell<(Option<i32>, Option<String>)>>,
+    open: Rc<Open>,
 }
 
 /// Adds a handler and remembers how to take it off again before `Close`.
@@ -337,6 +340,23 @@ fn fetch_icon(core: &ICoreWebView2_15, shared: &Rc<Shared>) -> windows::core::Re
     unsafe { core.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &done) }
 }
 
+/// The page scripts Edge hasn't confirmed yet, and what waits for that.
+#[derive(Default)]
+struct Open {
+    count: Cell<u32>,
+    last: Cell<Option<Box<dyn FnOnce()>>>,
+}
+/// One of them. Edge lets go of it with its answer, or when its process is gone.
+struct Asked(Rc<Open>);
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.count.update(|n| n - 1);
+        if self.0.count.get() == 0 {
+            self.0.last.take().into_iter().for_each(later);
+        }
+    }
+}
+
 impl View {
     fn new(env: Env, ctl: ICoreWebView2Controller, id: u64, gen: u32) -> Result<View> {
         // SAFETY: the controller was just handed to us and is live.
@@ -351,7 +371,7 @@ impl View {
             loaded: Cell::new(false),
             downloads: Cell::new(0),
         });
-        let v = View { env, ctl, core, shared, unhook: RefCell::default(), first: Rc::default(), grip: Rc::default() };
+        let v = View { env, ctl, core, shared, unhook: RefCell::default(), first: Rc::default(), grip: Rc::default(), open: Rc::default() };
         v.configure();
         let mut list = Vec::new();
         v.hook_page(&mut list);
@@ -372,7 +392,13 @@ impl View {
                     let _ = s.SetIsSwipeNavigationEnabled(false);
                 }
             }
-            let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new({
+                let asked = self.asked();
+                move |_, _| {
+                    let _ = &asked;
+                    Ok(())
+                }
+            }));
             let _ = self.core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(crate::ghost::scripts::NO_MUTED_AUTOPLAY), &done);
             if app_info::options().automation {
                 if let Ok(p) = self.profile() {
@@ -533,6 +559,9 @@ impl View {
                     if let Some(act) = keys::shortcut(vk as u16, keys::Mods::now()) {
                         a.SetHandled(true)?;
                         s.send(WebEvent::Shortcut(act));
+                    } else if vk == u32::from(VK_ESCAPE.0) && crate::ui::win::mouse_down() {
+                        // A tab may be under way.
+                        s.send(WebEvent::Shortcut(keys::Action::Escape));
                     }
                 }
             }
@@ -811,7 +840,9 @@ impl View {
             (g.0.replace(px), g.1.take())
         };
         let (grip, core) = (self.grip.clone(), self.core.clone());
+        let asked = self.asked();
         let h = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, id| {
+            let _ = &asked;
             let mut g = grip.borrow_mut();
             if g.0 == Some(px) && g.1.is_none() {
                 g.1 = Some(id);
@@ -837,7 +868,9 @@ impl View {
     /// Runs a script before anything else in the next page, once.
     pub fn first_script(&self, js: &str) {
         let first = self.first.clone();
+        let asked = self.asked();
         let h = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, id| {
+            let _ = &asked;
             *first.borrow_mut() = Some(id);
             Ok(())
         }));
@@ -866,12 +899,25 @@ impl View {
     }
 
     /// Takes the handlers off, closes the controller and lets go of everything.
-    pub fn close(&self) {
+    /// While Edge hasn't confirmed a page script yet, that has to wait: it would answer into what it
+    /// has just freed and take Wisp down with it. `then` runs when it's closed.
+    pub fn close(self: Rc<View>, then: impl FnOnce() + 'static) {
         for f in self.unhook.take() {
             f();
         }
+        if self.open.count.get() > 0 {
+            self.set_visible(false);
+            let v = self.clone();
+            self.open.last.set(Some(Box::new(move || v.close(then))));
+            return;
+        }
         // SAFETY: closing an already closed controller only returns an error.
         let _ = unsafe { self.ctl.Close() };
+        then();
+    }
+    fn asked(&self) -> Asked {
+        self.open.count.update(|n| n + 1);
+        Asked(self.open.clone())
     }
 
     // ---- extensions ----

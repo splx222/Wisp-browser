@@ -400,6 +400,13 @@ impl Canvas<'_> {
         // SAFETY: between BeginDraw and EndDraw, with a live brush and rectangle.
         unsafe { self.rt.FillRectangle(&rf(r), self.brush(c)) };
     }
+    /// Makes a part see-through again, whatever was drawn there.
+    pub fn erase(&self, r: Rect) {
+        self.clip(r);
+        // SAFETY: as above; the clip keeps it to `r`.
+        unsafe { self.rt.Clear(Some(&color(Col(0, 0.0)))) };
+        self.unclip();
+    }
     pub fn round(&self, r: Rect, radius: f32, c: Col) {
         let rr = D2D1_ROUNDED_RECT { rect: rf(r), radiusX: radius, radiusY: radius };
         // SAFETY: as above.

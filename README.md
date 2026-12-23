@@ -20,13 +20,15 @@ To know about new versions, Wisp asks GitHub shortly after it starts and once a 
 
 ## Your tabs next time
 
-Wisp saves your tabs when you close it and brings them back at the next start, all of them unloaded except the one you were looking at. Settings, When Wisp starts, **Start with an empty tab** switches that off; then no tabs are kept on the disk. Closing the last tab with Ctrl+W or its cross closes Wisp too, and that tab doesn't come back.
+Wisp saves your tabs when you close it and brings them back at the next start, all of them unloaded except the one you were looking at. Settings, When Wisp starts, **Start with an empty tab** switches that off; then no tabs are kept on the disk. With several windows, all of them come back if you leave Wisp with an update; if you close them one by one, the tabs of the last one do. Ctrl+Shift+T brings back tabs of a window you closed. Closing the last tab with Ctrl+W or its cross closes its window too, and that tab doesn't come back.
 
 ## The window
 
 - **Move it** by dragging the top 32 px, anywhere from left to right. Over a page that strip is invisible; a faint line shows where it ends when you point at it. Clicks still reach the page, and videos keep playing while you drag.
 - **New tab** (Ctrl+T, or the + after your tabs) is just the logo and a search field. It uses no engine, so you can open as many as you like. Paste several addresses into the field at once and each gets its own tab.
-- **Split screen**: the split button or Ctrl+Shift+E puts a second page beside the one you see, or right-click a tab and choose **Open beside this page**. Drag the gap between them. The same button goes back to one page.
+- **Several windows**: drag a tab out of its row and let go over the middle of the page, or anywhere outside the window, and it gets a window of its own. The page moves along as it is, without loading again. Drop it on another Wisp window's tabs to move it there. Ctrl+N opens an empty window.
+- **Split screen**: drag a tab onto the left or right side of the page and it opens on that side; the half it will take is tinted. Or use the split button or Ctrl+Shift+E to put a second page beside the one you see, or right-click a tab and choose **Open beside this page**. Drag the gap between them. The same button goes back to one page.
+- **The window buttons**: with tabs down the side, minimize, maximize and close slide down when you point at the window's top right corner, and go back up when you leave. With tabs across the top they're always there.
 - **Downloads** is the button at the bottom right of the sidebar.
 - **Never unload**: right-click a tab and choose Never unload to keep a site running in the background. Settings has the list.
 
@@ -68,7 +70,7 @@ Hover over a tab to see its state in words.
 - The RAM budget never touches the tab you see, tabs with sound, "Keep alive" tabs or running downloads. If those alone are over the budget, the total stays over it.
 - When the total is over budget and no tab is left to unload, Wisp stops the background workers of all sites. Sites start them again when they need them.
 - WebView2 gives extensions no toolbar button, badge or popup window. Wisp opens an extension's popup as a tab instead, and extensions that need more than that may not work.
-- In a split screen both pages are live, so it takes the memory of two.
+- In a split screen both pages are live, so it takes the memory of two. The same goes for two windows: each shows a live page. The window itself costs next to nothing, and the RAM budget counts all windows together.
 - On a site in Lite mode, the page starts below the strip that moves the window, because it runs no scripts that could share it.
 - The WebView2 Runtime is needed. Windows 11 has it, and nearly every Windows 10 PC. If it's missing, Wisp shows a button to Microsoft's download page.
 
@@ -77,6 +79,7 @@ Hover over a tab to see its state in words.
 | Keys | |
 |---|---|
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close it, reopen the last closed one |
+| Ctrl+N | New window |
 | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1 to 9 | Next, previous, or a certain tab (9 is the last) |
 | Ctrl+K | Find an open tab |
 | Ctrl+L | Address field |
@@ -89,9 +92,9 @@ Hover over a tab to see its state in words.
 | Ctrl+H, Ctrl+J, Ctrl+comma | History, downloads, settings |
 | Ctrl+Shift+M | What uses how much memory |
 | F12 | Developer tools |
-| Esc | Close a panel |
+| Esc | Close a panel, or put a tab you're dragging back |
 
-Right-click a tab for Pin, Keep alive, Never unload, Unload now, Lite mode, Open beside this page and Close. Right-click an empty part of the frame for the rest.
+Right-click a tab for Pin, Keep alive, Never unload, Unload now, Lite mode, Open beside this page, Move to a new window and Close. Right-click an empty part of the frame for the rest.
 
 ## The sidebar
 
@@ -144,7 +147,7 @@ The result is `target\release\wisp.exe`. It needs no installer and no extra file
 2. Commit, tag it with the same number, and push both:
 
 ```powershell
-git push origin main v0.3.0
+git push origin main v0.4.0
 ```
 
 GitHub then builds, tests and publishes `wisp.exe` (`.github/workflows/release.yml`). A few minutes later "Check for updates" finds it.
@@ -175,12 +178,13 @@ On one Windows 11 laptop (build 26300, WebView2 159.0.4402.78) on 22 December 20
 |---|---|
 | Program size | 1.5 MB |
 | One tab, a Wikipedia article, once quiet | 76 MB |
-| The same tab + 29 unloaded, after opening all 30 sites | 105 MB (+38 %, **the goal was within 15 %**; an earlier run gave 124 MB) |
+| The same tab + 29 unloaded, after opening all 30 sites | 105 MB (+38 %, **the goal was within 15 %**; other runs gave 117 and 124 MB) |
 | The same session after closing those 29 tabs | 116 MB, so the 29 tabs themselves cost nothing that can be measured |
-| Wisp restarted with all 30 tabs | 76 MB |
+| Wisp restarted with all 30 tabs | 76 to 88 MB |
 | The same without the hand-back described under Limits | 188 MB for one tab, 298 MB for 30 |
 | 20 heavy sites opened quickly, budget 600 MB | Peak of 811 MB while opening, under 600 MB from the last one on |
-| Wisp's own process with 50 tabs | 12 MB |
+| Wisp's own process with 50 tabs | 12 to 15 MB |
+| Three more empty windows | 0.3 MB |
 | Only empty tabs, no page open | 11 MB in all |
 | Snapshot on screen after clicking an unloaded tab | 24–38 ms |
 | Back to a paused tab | 25 ms, no reload |
@@ -196,11 +200,11 @@ Totals for the same pages vary by some tens of MB from run to run, because the l
 Run the checks yourself with Python 3 and Pillow. They open their own Wisp with its own data folder:
 
 ```powershell
-python tests/acceptance/checks.py C:\some\folder revive switch audio blocking lite crash tabs update
+python tests/acceptance/checks.py C:\some\folder revive switch audio blocking lite crash hasty tabs update
 ```
 
 ```powershell
-python tests/acceptance/features.py C:\some\folder strip exts split tabs passwords signins corners
+python tests/acceptance/features.py C:\some\folder strip exts split tabs passwords signins corners caps pull drag windows
 ```
 
 ```powershell
@@ -211,4 +215,4 @@ python tests/acceptance/memory.py C:\some\folder flat
 
 `frozen.py answers` stops Edge's process and checks that Wisp still answers; `frozen.py number` compares the memory shown with Windows' own count.
 
-Not tested: Windows 10, a clean Windows account, Narrator by ear, a real hand on the mouse (so dragging the window by its top strip was only checked up to the point where Windows takes over), and installing a real extension from a store (a self-made signed package from a local test server was used). The scripts send Wisp's windows the same messages a mouse and keyboard would.
+Not tested: Windows 10, a clean Windows account, Narrator by ear, a real hand on the mouse (so dragging tabs was checked with simulated mouse messages, and dragging the window by its top strip only up to the point where Windows takes over), and installing a real extension from a store (a self-made signed package from a local test server was used). The scripts send Wisp's windows the same messages a mouse and keyboard would.

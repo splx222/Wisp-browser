@@ -1,10 +1,9 @@
 //! The life of a tab: opening, leaving, pausing, unloading, reviving, crashing.
 
 use super::app::{App, EnvState, T_REVIVE, T_SCROLL};
-use super::{later, make_thumbnail, post, when_ready, Event, HOST};
+use super::{later, many, make_thumbnail, post, when_ready, Event, HOST};
 use crate::app_info;
 use crate::block::{self, matcher};
-use crate::budget::policy;
 use crate::ghost::{cache, scripts, PageState};
 use crate::storage::settings::UnloadAfter;
 use crate::storage::signins;
@@ -99,7 +98,10 @@ impl App {
         if self.tabs.list.len() == 1 {
             // The last tab takes the window with it, and isn't there on the next start.
             self.close_view(id);
-            self.tabs.list.clear();
+            let t = self.tabs.list.remove(i);
+            if !t.blank() && super::count() > 1 {
+                self.tabs.closed.push((0, t.save()));
+            }
             cache::remove(id);
             return self.begin_exit();
         }
@@ -116,7 +118,7 @@ impl App {
         self.closing.iter_mut().filter(|c| c.after == Some(id)).for_each(|c| c.after = after);
         self.closing.push(Closing { look, after, since: Instant::now() });
         if self.drag.as_ref().is_some_and(|d| d.id == id) {
-            (self.drag, self.press) = (None, None);
+            self.end_drag();
         }
         cache::remove(id);
         if !t.blank() {
@@ -135,7 +137,7 @@ impl App {
     }
 
     /// A tab that shares the screen is about to close: the other one takes all of it.
-    fn leave_pair(&mut self, id: u64) {
+    pub fn leave_pair(&mut self, id: u64) {
         if !self.split.as_ref().is_some_and(|s| s.has(id)) {
             return;
         }
@@ -266,7 +268,7 @@ impl App {
                             v.resume();
                         }
                         // It may have had to wait, and something else is in front by now.
-                        if super::with_app(|a| a.is_shown(id)) != Some(false) {
+                        if many::with_tab(id, |a| a.is_shown(id)) != Some(false) {
                             win::cut(host, r, hole);
                             win::set_pos(host, Some(HWND_TOP), r, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                             v.set_bounds(r.right - r.left, r.bottom - r.top);
@@ -490,19 +492,19 @@ impl App {
             self.set_stage(id, true, Some((note.into(), "Reload")), false);
         }
         when_ready(move || {
-            if let Some(v) = v {
-                v.close();
-            }
-            if let Some(h) = host {
-                win::destroy(h);
+            // Off the screen at once; closing it may have to wait a moment.
+            host.into_iter().for_each(|h| win::show(h, SW_HIDE));
+            let gone = move || host.into_iter().for_each(win::destroy);
+            match v {
+                Some(v) => v.close(gone),
+                None => gone(),
             }
         });
     }
 
-    pub fn unload_beyond_cap(&mut self) {
-        for id in policy::beyond_cap(&self.tabs.candidates()) {
-            self.unload(id);
-        }
+    /// All windows together keep only so many paused tabs.
+    pub fn unload_beyond_cap(&self) {
+        later(many::unload_beyond_cap);
     }
 
     /// Runs every second, and at once when "Unload after" changes.
@@ -618,7 +620,7 @@ impl App {
         };
         if !wanted {
             // The tab was closed or left while the controller was on its way.
-            return when_ready(move || v.close());
+            return when_ready(move || v.close(|| ()));
         }
         let stage = self.stages[self.pane(id)].hwnd;
         self.load_extensions(&v);
@@ -867,7 +869,7 @@ impl App {
 
     /// "Allow this site" must also hold back Edge's tracking prevention, or the big ad networks stay
     /// blocked. That's one switch for all tabs, so it follows the site in the visible one.
-    fn sync_tracking(&mut self, url: &str) {
+    pub fn sync_tracking(&mut self, url: &str) {
         let on = !matcher::host(url).is_some_and(|h| block::rules(|r| r.page(&h).allowed));
         let Some(v) = self.tabs.current().and_then(|t| t.view.clone()) else { return };
         if self.tracking.replace(on) != Some(on) {
@@ -877,6 +879,11 @@ impl App {
 
     /// The choice counts for the whole site, and only for new loads: reload its tabs that run.
     fn site_changed(&mut self, host: &str) {
+        self.follow_site(host);
+        let (main, host) = (self.main, host.to_string());
+        later(move || super::others(main, |a| a.follow_site(&host)));
+    }
+    fn follow_site(&mut self, host: &str) {
         let site = matcher::registrable(host);
         let active = self.tabs.active;
         for id in self.tabs.ids() {
@@ -961,16 +968,11 @@ impl App {
         match e {
             Event::Env(Some(env)) => {
                 self.env = EnvState::Ready(env);
-                self.create_views();
+                later(|| _ = super::each(App::create_views));
             }
             Event::Env(None) => {
                 (self.env, self.scheme) = (EnvState::None, None);
-                for id in self.shown() {
-                    if self.tabs.get(id).is_some_and(|t| t.state == State::Reviving) {
-                        self.tabs.get_mut(id).into_iter().for_each(|t| t.state = State::Ghost);
-                        self.set_stage(id, true, Some(("WebView2 couldn't start.".into(), "Retry")), false);
-                    }
-                }
+                later(|| _ = super::each(App::env_failed));
             }
             Event::View(id, gen, v) => self.got_view(id, gen, v),
             Event::Web(id, gen, WebEvent::NewWindow { popup, .. }) if stale(self, id, gen) => {
@@ -994,12 +996,21 @@ impl App {
             Event::ExtensionAdded(r) => self.extension_added(r),
             Event::SignedOff => {
                 self.signing_off = false;
-                self.exit_if_done();
+                later(|| _ = super::each(App::exit_if_done));
             }
             Event::Sample(list, frames) => self.sampled(list, frames),
             Event::Extension(folder, r) => self.got_extension(&folder, r),
             Event::Menu(id, item) => self.menu_chosen(id, item),
             Event::Script(s) => self.script_result = Some(s),
+        }
+    }
+
+    fn env_failed(&mut self) {
+        for id in self.shown() {
+            if self.tabs.get(id).is_some_and(|t| t.state == State::Reviving) {
+                self.tabs.get_mut(id).into_iter().for_each(|t| t.state = State::Ghost);
+                self.set_stage(id, true, Some(("WebView2 couldn't start.".into(), "Retry")), false);
+            }
         }
     }
 
@@ -1116,9 +1127,8 @@ impl App {
             WebEvent::Failed(Failure::Renderer) => self.crash(id),
             WebEvent::Failed(Failure::Browser) => {
                 self.env = EnvState::None;
-                for id in self.tabs.ids() {
-                    self.crash(id);
-                }
+                // All at once, so nobody's late news ends the next one.
+                later(|| _ = super::each(|a| a.tabs.ids().into_iter().for_each(|id| a.crash(id))));
             }
             WebEvent::Download(d) => {
                 self.download_news = !(self.panel.is_some() && self.section == Section::Downloads);
@@ -1204,8 +1214,8 @@ impl App {
                     p.refuse();
                     return post(Event::View(id, gen, None));
                 };
-                super::with_app(|a| {
-                    let v = Rc::new(v);
+                let v = Rc::new(v);
+                many::with_tab(id, |a| {
                     match a.tabs.get_mut(id).filter(|t| t.gen == gen) {
                         Some(t) => {
                             t.view = Some(v.clone());
@@ -1221,7 +1231,7 @@ impl App {
                         }
                         None => later(move || {
                             p.refuse();
-                            v.close();
+                            v.close(|| ());
                         }),
                     }
                 });

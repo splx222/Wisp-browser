@@ -18,6 +18,9 @@ pub struct SavedTab {
     pub keep_alive: bool,
 }
 
+/// A window's rectangle when it isn't maximized (left, top, right, bottom), and whether it is.
+pub type Place = ([i32; 4], bool);
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -27,14 +30,21 @@ pub struct Session {
     /// The two tabs that share the screen and how much of it the left one has.
     pub split: Option<(usize, usize, f32)>,
     pub tabs: Vec<SavedTab>,
+    pub place: Option<Place>,
+    /// The other windows, if there were several.
+    pub more: Vec<Session>,
 }
 
 impl Session {
     pub fn load() -> Self {
         let mut s: Session = super::load(FILE);
-        s.tabs.retain(|t| t.nav.current().is_some());
-        s.active = s.active.min(s.tabs.len().saturating_sub(1));
+        s.tidy();
+        s.more.iter_mut().for_each(Session::tidy);
         s
+    }
+    fn tidy(&mut self) {
+        self.tabs.retain(|t| t.nav.current().is_some());
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
     }
     pub fn save(&self) {
         super::save(FILE, self);
@@ -69,7 +79,8 @@ mod tests {
             pinned: true,
             keep_alive: false,
         };
-        let s = Session { resume: true, split: Some((0, 1, 0.5)), active: 1, tabs: vec![tab, SavedTab::default()] };
+        let other = Session { place: Some(([5, 6, 700, 800], true)), tabs: vec![SavedTab { id: 9, ..Default::default() }], ..Default::default() };
+        let s = Session { resume: true, split: Some((0, 1, 0.5)), active: 1, tabs: vec![tab, SavedTab::default()], place: None, more: vec![other] };
         let file = std::env::temp_dir().join(format!("wisp-session-test-{}.json", std::process::id()));
         std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
         let mut back: Session = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();

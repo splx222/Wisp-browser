@@ -163,7 +163,8 @@ pub fn draw_debug(app: &App, c: &mut Canvas) {
             .map(|t| crate::window::input::domain(t.url()))
             .collect();
         let what = match (p.info.kind, pages.is_empty()) {
-            ("Renderer", true) => "serves no page".into(),
+            ("Renderer", true) if p.info.frames.is_empty() => "serves no page".into(),
+            ("Renderer", true) => "another window".into(),
             _ => pages.join(", "),
         };
         row(c, p.info.kind, &format!("{} {what}", p.info.pid), &mb(p.kb), false);
@@ -174,6 +175,24 @@ pub fn draw_debug(app: &App, c: &mut Canvas) {
         let v = t.memory.map_or(String::new(), |(m, shared)| format!("{m} MB{}", if shared { " shared" } else { "" }));
         row(c, t.state.label(), &t.name(), &v, false);
     }
+}
+
+// ---- a tab that's being carried ----
+
+pub const CARRY: (f32, f32) = (220.0, 46.0);
+
+pub fn draw_carry(app: &App, c: &mut Canvas) {
+    frame(app, c, c.h);
+    let Some((d, t)) = app.drag.as_ref().and_then(|d| Some((d, app.tabs.get(d.id)?))) else { return };
+    let says = d.out.map_or("", |o| o.says());
+    let icon = Rect::new(14.0, (c.h - 16.0) / 2.0, 16.0, 16.0);
+    let seen = app.is_shown(t.id);
+    draw_icon(app, c, &Look::of(t, seen), icon);
+    badges(app, c, t.id, badge_of(t, seen), icon);
+    let y = if says.is_empty() { (c.h - 18.0) / 2.0 } else { 5.0 };
+    let y = c.fx.ease(Key::Y, id("title"), y);
+    c.text(&t.name(), Rect::new(42.0, y, c.w - 54.0, 18.0), TITLE, app.theme.text);
+    c.text(says, Rect::new(42.0, 23.0, c.w - 54.0, 17.0), Font { size: 11.0, ..TITLE }, app.theme.dim);
 }
 
 // ---- the list of extensions ----
